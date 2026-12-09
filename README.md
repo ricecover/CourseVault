@@ -1,6 +1,6 @@
-# Inkwell Course Archive · 水墨书斋
+# CourseVault
 
-> A zero-dependency desktop study archive for **Canvas**, **Blackboard Learn**, **Moodle**, and **D2L Brightspace** — featuring a university-aware Past Exam Papers engine, an interactive drag-and-drop pre-download Folder Planner, AI/NotebookLM Study Pack exports, `.ics` deadline calendars, multi-IDE workspace cleanup, and a bilingual **Chinese Ink-Wash (水墨风)** interface.
+> A zero-dependency desktop course materials manager for **Canvas**, **Blackboard Learn**, **Moodle**, and **D2L Brightspace** — featuring a multi-university Past Exam Papers engine, an interactive drag-and-drop pre-download Folder Planner, AI/NotebookLM Study Pack exports, `.ics` deadline calendars, multi-IDE workspace cleanup, and a bilingual **EN / 中文** interface.
 
 ![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20stdlib%20only-3776AB?logo=python&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20pip%20packages-2f6b56)
@@ -64,14 +64,14 @@
 **Zero `pip install` needed** — runs entirely on the Python 3.9+ standard library!
 
 ```bash
-git clone https://github.com/ricecover/inkwell-course-archive.git
-cd inkwell-course-archive
+git clone https://github.com/ricecover/CourseVault.git
+cd CourseVault
 python canvas_downloader.py
 ```
 
 ### Windows One-Click Launch
-- Double-click `Start Canvas Downloader.bat` to launch directly as a clean standalone Edge/Chrome app window.
-- Optional: run `Create Desktop Shortcut.bat` once to add a desktop shortcut with the custom ink-seal icon (`app_icon.ico`).
+- Double-click `Start CourseVault.bat` to launch directly as a clean standalone Edge/Chrome app window.
+- Optional: run `Create Desktop Shortcut.bat` once to add a `CourseVault` desktop shortcut.
 
 ### Headless CLI Mode
 ```bash
@@ -87,13 +87,13 @@ python canvas_downloader.py --serve-only --port 8765
 ## Architecture
 
 ```text
-inkwell-course-archive/
+CourseVault/
 ├── canvas_downloader.py   # Local HTTP app server, layout presets, organizer, IDE cleanup, .ics & Study Packs
 ├── lms_clients.py         # Zero-dependency Canvas, Blackboard, Moodle, D2L clients + CDP browser SSO
 ├── past_papers.py         # 22+ University directory + DSpace / Web / HKN / MIT OCW past-paper adapters
-├── ui.html                # Single-file 水墨书斋 UI (Xuan Paper Light & Ink Night Dark, EN / 中文)
-├── app_icon.ico           # Custom crimson ink-seal desktop icon
-├── Start Canvas Downloader.bat
+├── ui.html                # Single-file desktop UI (Light & Dark themes, EN / 中文)
+├── app_icon.ico           # Desktop application icon
+├── Start CourseVault.bat
 ├── Create Desktop Shortcut.bat
 └── docs/screenshots/      # Clean UI preview screenshots
 ```

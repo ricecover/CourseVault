@@ -1,4 +1,4 @@
-Course Materials Study Archive — 水墨书斋 v4.0
+CourseVault — Multi-LMS Course Materials Manager (v4.0)
 (Canvas · Blackboard · Moodle · D2L · 22+ Universities)
 =====================================================================
 No Python, IDE, or setup required! Everything needed is included in this folder.
@@ -12,7 +12,7 @@ Supported Platforms:
 
 How to use:
 1. Unzip this entire folder anywhere on your Windows PC.
-2. Double-click "Start Canvas Downloader.bat" to open the app.
+2. Double-click "Start CourseVault.bat" to open the app.
    (Optional: double-click "Create Desktop Shortcut.bat" once to put an icon on your Desktop.)
 3. On the sign-in screen:
    - Step 1: Select your University / School (or choose "Other / Custom University").

@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 r"""
-PolyU Canvas Course Material Auto-Downloader
---------------------------------------------
-Desktop GUI + automated PolyU ADFS/SAML Canvas downloader that:
-- Organizes existing enrolled courses in semester layers (Y1S1, Y1S2, Y2S1, ...)
-- Lets the user check multiple courses and download materials course by course
-- Scans Modules, Files/Folders, Pages, Assignments, Syllabus, and Announcements
-- Categorizes files into:
-    Lecture Notes, Lab Notes, Tutorial Notes, Assignments, Exam Papers, and Code
-- Separates different code files / code archives into individual subfolders under Code/
-- Always saves into an existing course folder under D:\UniversityMaterials if one matches
+CourseVault — Multi-LMS Course Materials Manager
+------------------------------------------------
+Zero-dependency desktop application for Canvas, Blackboard Learn, Moodle, and D2L Brightspace:
+- Organizes enrolled courses by semester (Y1S1, Y1S2, Y2S1, ...)
+- Multi-university Past Exam Papers engine (22+ built-in universities + custom DSpace/Web URL)
+- Interactive drag-and-drop pre-download Folder Planner & 5 customizable folder layouts
+- Smart categorization, multi-IDE workspace cleanup, .ics deadlines & NotebookLM Study Packs
 """
 
 from __future__ import annotations
@@ -623,7 +620,7 @@ def build_deadlines_ics(deadlines: List[dict], cal_name: str = "Course Deadlines
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
-        "PRODID:-//Course Materials Study Archive//Multi-LMS v4.0//EN",
+        "PRODID:-//CourseVault//Multi-LMS Course Materials Manager v4.0//EN",
         "CALSCALE:GREGORIAN",
         "METHOD:PUBLISH",
         f"X-WR-CALNAME:{_ics_escape(cal_name)}",
@@ -3453,7 +3450,7 @@ def run_cli_test(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Universal LMS Course Material Downloader (Canvas, Blackboard, Moodle, D2L)")
+    parser = argparse.ArgumentParser(description="CourseVault — Multi-LMS Course Materials Manager (Canvas, Blackboard, Moodle, D2L)")
     parser.add_argument("--test-course", help="Run headless download test for matching course code/name")
     parser.add_argument("--platform", default=None, help="LMS platform: auto, canvas, blackboard, moodle, d2l")
     parser.add_argument("--url", default=None, help="Override LMS base URL for --test-course")

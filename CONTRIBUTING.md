@@ -1,4 +1,4 @@
-# Contributing to Inkwell Course Archive
+# Contributing to CourseVault
 
 Contributions are warmly welcome! Because this project has **zero external pip dependencies**, all code must run on the Python 3.9+ standard library.
 
