@@ -1909,7 +1909,7 @@ class CourseDownloader:
                                 )
 
                             ide_rep = clean_ide_artifacts(unwrapped, dry_run=False, write_root_gitignore=False)
-                            if final_cat == "Code":
+                            if final_cat == "Code" or self._dir_contains_code(unwrapped):
                                 self._sanitize_extracted_code_tree(unwrapped)
                             sub_dir = _dir_from_rel(final_folder)
                             rel_label = final_folder or archive_stem(item.filename)
