@@ -340,19 +340,24 @@ def _find_java_package_span(text: str) -> Optional[Tuple[int, int, str]]:
 
 
 def _find_java_insert_offset(text: str) -> int:
-    """Find the safest top offset (after BOM & leading header comments/blank lines) to insert 'package ...;'."""
+    """
+    Find the safest top offset to insert 'package ...;'.
+    Skips UTF-8 BOM and non-Javadoc file license comments ('/* ... */' with single '*', or '// ...'),
+    but NEVER skips '/** ... */' Javadoc comments so class Javadocs stay attached to the class.
+    """
     n = len(text)
     i = 1 if text.startswith("\ufeff") else 0
     while i < n:
-        # Skip whitespace/newlines
         while i < n and text[i] in " \t\r\n":
             i += 1
+        # Stop BEFORE Javadoc '/**' so package sits above class Javadoc!
+        if i + 2 < n and text[i : i + 3] == "/**":
+            break
         if i + 1 < n and text[i : i + 2] == "/*":
             end = text.find("*/", i + 2)
             if end == -1:
                 break
             i = end + 2
-            # Consume trailing newline after header comment
             if i < n and text[i] == "\r":
                 i += 1
             if i < n and text[i] == "\n":
@@ -366,16 +371,175 @@ def _find_java_insert_offset(text: str) -> int:
     return i
 
 
+def _find_top_level_public_java_type(text: str) -> Optional[str]:
+    """Return the identifier of a top-level `public class|interface|enum|record <Name>` if present."""
+    masked = _strip_java_comments_keep_len(text)
+    depth = 0
+    i = 0
+    n = len(masked)
+    top_chunks: List[str] = []
+    chunk_start = 0
+    while i < n:
+        ch = masked[i]
+        if ch == "{":
+            if depth == 0:
+                top_chunks.append(masked[chunk_start:i])
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                chunk_start = i + 1
+        i += 1
+    if depth == 0 and chunk_start < n:
+        top_chunks.append(masked[chunk_start:])
+    top_text = "\n".join(top_chunks)
+    m = re.search(
+        r"\bpublic\s+(?:(?:abstract|final|strictfp|sealed|non-sealed)\s+)*(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        top_text,
+    )
+    return m.group(1) if m else None
+
+
+def _merge_json_settings_file(settings_path: Path, updates: dict) -> bool:
+    """Safely merge `updates` into a `.vscode/settings.json` file without losing user keys."""
+    existing: dict = {}
+    if settings_path.is_file():
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+    changed = False
+    for k, v in updates.items():
+        if existing.get(k) != v:
+            existing[k] = v
+            changed = True
+    if changed or not settings_path.is_file():
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return True
+    return False
+
+
+_CODE_DIR_NAME_RE = re.compile(r"^(?:\d+[_.\-\s]+)?(?:source[_\s]*)?codes?$", re.I)
+
+
+def resolve_java_source_root(
+    target_dir: Path, course_dir: Optional[Path] = None
+) -> Tuple[Path, Optional[Path]]:
+    """
+    Authoritative source-root resolver. Given either a `<Course Root>` or `<Course Root>/Code`
+    (or a standalone project folder), returns `(code_root, inferred_course_dir)`:
+      - Explicit `course_dir` is respected as-is.
+      - If `target_dir` is a course folder containing a `Code` / `07_Code` subfolder (and no
+        `.java` files outside it), resolves `(target_dir / Code, target_dir)`.
+      - If `target_dir` itself is named `Code` / `07_Code`, infers `course_dir = target_dir.parent`.
+      - For standalone Java directories, returns `(target_dir, None)` so the parent folder is untouched.
+    """
+    target = Path(target_dir).resolve()
+    if course_dir is not None:
+        return target, Path(course_dir).resolve()
+
+    if target.is_dir():
+        code_children = [
+            d for d in sorted(target.iterdir())
+            if d.is_dir() and _CODE_DIR_NAME_RE.match(d.name)
+        ]
+        if code_children:
+            skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
+            outer_java = False
+            for fp in target.rglob("*.java"):
+                if not fp.is_file():
+                    continue
+                rel_parts = fp.relative_to(target).parts
+                if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
+                    continue
+                if rel_parts and rel_parts[0] in {c.name for c in code_children}:
+                    continue
+                outer_java = True
+                break
+            if not outer_java:
+                return code_children[0].resolve(), target
+
+    if _CODE_DIR_NAME_RE.match(target.name) and target.parent.exists() and target.parent != target:
+        return target, target.parent.resolve()
+
+    return target, None
+
+
+def write_unified_java_ide_config(code_root: Path, course_dir: Optional[Path] = None) -> dict:
+    """
+    Write authoritative IDE source-root configuration so VS Code (Red Hat JDT.LS), Cursor,
+    and other editors treat `code_root` (e.g. `Code/`) as ONE single unified Java source root
+    whether the user opens `<Course Root>` OR `<Course Root>/Code` directly.
+    """
+    code_root, course_dir = resolve_java_source_root(code_root, course_dir=course_dir)
+
+    written: List[str] = []
+    # 1. Config inside Code/.vscode/settings.json (when opening Code/ directly)
+    code_settings = code_root / ".vscode" / "settings.json"
+    if _merge_json_settings_file(
+        code_settings,
+        {
+            "java.project.sourcePaths": ["."],
+            "java.project.outputPath": "out",
+            "java.project.referencedLibraries": [
+                "**/lib/**/*.jar",
+                "**/libs/**/*.jar",
+                "lib/**/*.jar",
+            ],
+        },
+    ):
+        written.append(str(code_settings))
+
+    # 2. Config inside <Course Root>/.vscode/settings.json (when opening the whole course folder!)
+    if course_dir is not None and course_dir != code_root:
+        try:
+            rel_code = code_root.relative_to(course_dir).as_posix()
+        except ValueError:
+            rel_code = ""
+        if rel_code and not rel_code.startswith(".."):
+            course_settings = course_dir / ".vscode" / "settings.json"
+            if _merge_json_settings_file(
+                course_settings,
+                {
+                    "java.project.sourcePaths": [rel_code],
+                    "java.project.outputPath": f"{rel_code}/out",
+                    "java.project.referencedLibraries": [
+                        f"{rel_code}/**/lib/**/*.jar",
+                        f"{rel_code}/**/libs/**/*.jar",
+                        "lib/**/*.jar",
+                    ],
+                },
+            ):
+                written.append(str(course_settings))
+
+    return {"written": written}
+
+
 def _sanitize_code_tree_paths(root_dir: Path) -> dict:
     """
     Ensure every non-hidden subdirectory and code filename under `root_dir` has no spaces
-    and uses legal package/identifier names.
+    and uses legal package/identifier names, and strip boilerplate source-jar META-INF wrappers.
     """
     stats = {"renamed_dirs": 0, "renamed_files": 0}
     if not root_dir.exists() or not root_dir.is_dir():
         return stats
 
     skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
+
+    # 0. Remove trivial source-jar META-INF/MANIFEST.MF wrappers (no Main-Class, no services)
+    for meta_dir in [p for p in root_dir.rglob("*") if p.is_dir() and p.name.upper() == "META-INF"]:
+        children = list(meta_dir.rglob("*"))
+        files = [c for c in children if c.is_file()]
+        if len(files) == 1 and files[0].name.upper() == "MANIFEST.MF":
+            try:
+                mf_txt = files[0].read_text(encoding="utf-8", errors="ignore")
+                if "main-class:" not in mf_txt.lower() and len(mf_txt.strip().splitlines()) <= 5:
+                    shutil.rmtree(meta_dir, ignore_errors=True)
+            except OSError:
+                pass
 
     # 1. Rename code files (and space-containing files inside code dirs), skipping hidden dot-folders
     for fp in sorted([p for p in root_dir.rglob("*") if p.is_file()], key=lambda x: len(x.parts), reverse=True):
@@ -434,24 +598,35 @@ def _sanitize_code_tree_paths(root_dir: Path) -> dict:
     return stats
 
 
-def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dict:
+def normalize_java_packages(
+    code_root: Path,
+    sanitize_names: bool = True,
+    course_dir: Optional[Path] = None,
+    write_ide_config: bool = True,
+) -> dict:
     """
     Unify `code_root` (e.g., Code/) as ONE single Java Sources Root so every `.java` file:
       1. Lives in a space-free, legal named package directory (never the unnamed default package).
-      2. Declares `package <exact.subpath>;` with a space after `package`, matching its exact
-         relative directory path under `code_root`.
-      3. Automatically updates sibling/internal `import` statements inside the same sub-project
-         when an extracted project's package gained a parent prefix (e.g. `import p.A;` ->
-         `import Lecture.Lecture_6.Lecture_6_2.src.p.A;`).
+      2. Matches its `public class/interface/enum/record` filename casing (fixing e.g. HeapSort.java -> Heapsort.java).
+      3. Declares `package <exact.subpath>;` at the top of the file (above class Javadoc), matching
+         its exact relative directory path under `code_root`.
+      4. Automatically updates sibling/internal `import` statements inside the same sub-project.
+      5. Writes `.vscode/settings.json` (`java.project.sourcePaths`) in both `<Course Root>` and `<Code Root>`
+         so VS Code / Eclipse JDT.LS locks onto `code_root` as the single source root immediately.
+      6. Leaves self-contained Maven (`pom.xml`) / Gradle (`build.gradle`) sub-projects untouched.
     Idempotent: running multiple times produces 0 changes after the first normalization.
     """
+    code_root, resolved_course_dir = resolve_java_source_root(code_root, course_dir=course_dir)
     report = {
         "source_root": str(code_root),
+        "course_dir": str(resolved_course_dir) if resolved_course_dir else "",
         "scanned": 0,
         "updated": 0,
         "imports_updated": 0,
         "renamed_dirs": 0,
         "renamed_files": 0,
+        "public_type_renames": 0,
+        "ide_configs_written": [],
         "root_default_files": [],
     }
     if not code_root.exists() or not code_root.is_dir():
@@ -463,31 +638,84 @@ def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dic
         report["renamed_files"] = r_stats["renamed_files"]
 
     skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
-    java_files: List[Path] = []
+
+    # Detect self-managed Maven / Gradle project roots inside code_root so we don't break their pom.xml/gradle layout
+    managed_build_roots: List[Path] = []
+    for marker in ("pom.xml", "build.gradle", "build.gradle.kts"):
+        for mp in code_root.rglob(marker):
+            rel_parts = mp.relative_to(code_root).parts
+            if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
+                continue
+            managed_build_roots.append(mp.parent.resolve())
+
+    def _inside_managed_build(p: Path) -> bool:
+        rp = p.resolve()
+        return any(rp == mb or mb in rp.parents for mb in managed_build_roots)
+
+    raw_java_files: List[Path] = []
     for fp in sorted(code_root.rglob("*.java")):
         if not fp.is_file():
             continue
         rel_parts = fp.relative_to(code_root).parts
         if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
             continue
+        if _inside_managed_build(fp):
+            continue
+        raw_java_files.append(fp)
+
+    # Pass 0: Align filename with top-level `public class|interface|enum|record <Name>` (JLS §7.6)
+    java_files: List[Path] = []
+    for fp in raw_java_files:
+        try:
+            txt0 = fp.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            txt0 = fp.read_text(encoding="latin-1")
+        pub_type = _find_top_level_public_java_type(txt0)
+        if pub_type and f"{pub_type}.java" != fp.name:
+            desired = fp.with_name(f"{pub_type}.java")
+            if fp.name.lower() == desired.name.lower():
+                # Case-only rename on Windows NTFS requires 2-step rename via temporary filename
+                tmp_case = fp.with_name(f"{fp.name}.__case_tmp__")
+                try:
+                    fp.rename(tmp_case)
+                    tmp_case.rename(desired)
+                    fp = desired
+                    report["public_type_renames"] += 1
+                except OSError:
+                    if tmp_case.exists() and not fp.exists():
+                        try:
+                            tmp_case.rename(fp)
+                        except OSError:
+                            pass
+            elif not desired.exists():
+                try:
+                    fp.rename(desired)
+                    fp = desired
+                    report["public_type_renames"] += 1
+                except OSError:
+                    pass
         java_files.append(fp)
 
     report["scanned"] = len(java_files)
     if not java_files:
         return report
 
+    if write_ide_config:
+        ide_rep = write_unified_java_ide_config(code_root, course_dir=resolved_course_dir)
+        report["ide_configs_written"] = ide_rep["written"]
+
     # Pass 1: Read files, compute exact expected package, and infer sub-project root mappings
     file_records: List[dict] = []
-    # unit_root_dir -> {old_pkg: new_pkg}
-    unit_pkg_maps: Dict[Path, Dict[str, str]] = {}
+    unit_pkg_maps: Dict[Path, Dict[str, List[str]]] = {}
+    pkg_stems: Dict[str, set] = {}
 
     for fp in java_files:
         rel_dir_parts = fp.parent.relative_to(code_root).parts
         if not rel_dir_parts:
-            # File sits directly in Code/ root (depth 0)
             report["root_default_files"].append(fp.name)
             continue
         new_pkg = ".".join(rel_dir_parts)
+        pkg_stems.setdefault(new_pkg, set()).add(fp.stem)
         try:
             raw_text = fp.read_text(encoding="utf-8")
         except UnicodeDecodeError:
@@ -496,9 +724,6 @@ def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dic
         pkg_span = _find_java_package_span(raw_text)
         old_pkg = pkg_span[2] if pkg_span else ""
 
-        # Determine the sub-project's original source root so internal imports resolve accurately:
-        # e.g., Assignment/Assignment_1/src/hk/edu/... with old_pkg='hk.edu....' -> unit_root = Assignment/Assignment_1/src
-        # e.g., Lecture/Lecture_4/Lecture_4_4/src/Main.java with old_pkg='' -> unit_root = Lecture/Lecture_4/Lecture_4_4/src
         unit_root = fp.parent
         if old_pkg and new_pkg.endswith("." + old_pkg):
             old_depth = len(old_pkg.split("."))
@@ -512,7 +737,22 @@ def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dic
             unit_root = code_root.joinpath(*rel_dir_parts[: src_idx + 1])
 
         if old_pkg and old_pkg != new_pkg:
-            unit_pkg_maps.setdefault(unit_root, {})[old_pkg] = new_pkg
+            cand_list = unit_pkg_maps.setdefault(unit_root, {}).setdefault(old_pkg, [])
+            if new_pkg not in cand_list:
+                cand_list.append(new_pkg)
+            # For multi-root projects like Assignment_1/src + Assignment_1/test, also expose src/
+            # mappings at Assignment_1 so sibling test/ files resolve imports from src/.
+            if (
+                unit_root != code_root
+                and unit_root.name.lower() in {"src", "test", "tests"}
+                and (code_root in unit_root.parent.parents or unit_root.parent == code_root)
+            ):
+                p_list = unit_pkg_maps.setdefault(unit_root.parent, {}).setdefault(old_pkg, [])
+                if new_pkg not in p_list:
+                    if unit_root.name.lower() == "src":
+                        p_list.insert(0, new_pkg)
+                    else:
+                        p_list.append(new_pkg)
 
         file_records.append(
             {
@@ -525,7 +765,7 @@ def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dic
             }
         )
 
-    # Pass 2: Rewrite package declaration and unit-local imports
+    # Pass 2: Rewrite package declaration (hoisting above leading /** Javadoc */ if misplaced) & unit-local imports
     for rec in file_records:
         fp: Path = rec["path"]
         text: str = rec["text"]
@@ -534,11 +774,27 @@ def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dic
         eol = "\r\n" if "\r\n" in text else "\n"
         updated_text = text
 
-        # 2a. Fix or insert `package <new_pkg>;`
         expected_stmt = f"package {new_pkg};"
         if pkg_span is not None:
             s_idx, e_idx, _old = pkg_span
-            if updated_text[s_idx:e_idx] != expected_stmt:
+            before_pkg = updated_text[:s_idx]
+            # Check if a `/** ... */` Javadoc comment was placed above `package ...;`
+            if "/**" in before_pkg and _strip_java_comments_keep_len(before_pkg).strip() == "":
+                # Remove the misplaced package line (and trailing newline) and re-insert cleanly above Javadoc
+                cut_end = e_idx
+                while cut_end < len(updated_text) and updated_text[cut_end] in " \t":
+                    cut_end += 1
+                if cut_end < len(updated_text) and updated_text[cut_end] == "\r":
+                    cut_end += 1
+                if cut_end < len(updated_text) and updated_text[cut_end] == "\n":
+                    cut_end += 1
+                without_pkg = updated_text[:s_idx].rstrip(" \t") + updated_text[cut_end:]
+                ins = _find_java_insert_offset(without_pkg)
+                prefix = without_pkg[:ins]
+                suffix = without_pkg[ins:].lstrip("\r\n")
+                sep_before = "" if (not prefix or prefix.endswith("\n") or prefix == "\ufeff") else eol
+                updated_text = prefix + sep_before + expected_stmt + eol + eol + suffix
+            elif updated_text[s_idx:e_idx] != expected_stmt:
                 updated_text = updated_text[:s_idx] + expected_stmt + updated_text[e_idx:]
         else:
             ins = _find_java_insert_offset(updated_text)
@@ -549,13 +805,16 @@ def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dic
             updated_text = prefix + sep_before + expected_stmt + sep_after + suffix
 
         # 2b. Rewrite internal sibling imports within the same unit root
-        local_map: Dict[str, str] = {}
+        local_map: Dict[str, List[str]] = {}
         # Collect mappings from the file's own unit_root (and any parent unit_root up to code_root)
         cur = rec["unit_root"]
         while True:
             if cur in unit_pkg_maps:
-                for k, v in unit_pkg_maps[cur].items():
-                    local_map.setdefault(k, v)
+                for k, vals in unit_pkg_maps[cur].items():
+                    dst = local_map.setdefault(k, [])
+                    for v in vals:
+                        if v not in dst:
+                            dst.append(v)
             if cur == code_root or cur.parent == cur:
                 break
             cur = cur.parent
@@ -568,11 +827,19 @@ def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dic
             for m in re.finditer(r"(?<![A-Za-z0-9_])import\s+(static\s+)?([A-Za-z_][A-Za-z0-9_.]*(?:\.\*)?)\s*;", masked):
                 is_static = m.group(1) or ""
                 imp_target = m.group(2)
-                for old_p, new_p in sorted_mappings:
-                    if imp_target.startswith(new_p + ".") or imp_target == new_p:
+                for old_p, new_p_cands in sorted_mappings:
+                    if any(imp_target.startswith(np + ".") or imp_target == np for np in new_p_cands):
                         break
                     if imp_target.startswith(old_p + "."):
-                        rewritten = new_p + imp_target[len(old_p) :]
+                        tail = imp_target[len(old_p) + 1 :]
+                        first_seg = tail.split(".", 1)[0]
+                        chosen_np = new_p_cands[0]
+                        if first_seg and first_seg != "*":
+                            for cand_np in new_p_cands:
+                                if first_seg in pkg_stems.get(cand_np, ()):
+                                    chosen_np = cand_np
+                                    break
+                        rewritten = chosen_np + imp_target[len(old_p) :]
                         edits.append((m.start(), m.end(), f"import {is_static}{rewritten};"))
                         report["imports_updated"] += 1
                         break
@@ -891,6 +1158,10 @@ def clean_ide_artifacts(
             is_build_out = dl in IDE_BUILD_OUTPUT_DIRS
 
             if is_always_ide:
+                # Preserve consolidated root `.vscode/settings.json` (only delete nested `.vscode` inside subdirectories)
+                if is_root and dl == ".vscode" and (dpath / "settings.json").is_file():
+                    keep_dirs.append(dname)
+                    continue
                 # Extra safety: never remove if user source/docs somehow live inside (except .idea/.vscode/.vs caches)
                 if dl not in {".idea", ".vscode", ".vs", "__pycache__", ".ipynb_checkpoints", "__macosx", ".pytest_cache", ".mypy_cache", ".ruff_cache"}:
                     if _dir_contains_protected_files(dpath):
@@ -2099,6 +2370,24 @@ class CourseDownloader:
         def _dir_from_rel(rel_folder: str) -> Path:
             return (course_dir / Path(*rel_folder.split("/"))) if rel_folder else course_dir
 
+        # Pre-write unified IDE Java source-root settings before Java files hit disk so an
+        # already-open VS Code window never guesses fragmented sub-folder source roots mid-download.
+        has_java_candidates = any(
+            Path(it.filename).suffix.lower() in {".java", ".jar"}
+            or (it.category == "Code" and is_archive_filename(it.filename))
+            for it in filtered
+        )
+        pre_written_ide_cfgs: List[Path] = []
+        if has_java_candidates and self.layout_preset != "flat":
+            code_root_pre_rel = self._category_root_name(course_dir, "Code")
+            if code_root_pre_rel:
+                code_root_pre = _dir_from_rel(code_root_pre_rel)
+                pre_rep = write_unified_java_ide_config(code_root_pre, course_dir=course_dir)
+                pre_written_ide_cfgs = [Path(p) for p in pre_rep["written"]]
+                for p in pre_written_ide_cfgs:
+                    if p not in self.created_paths:
+                        self.created_paths.append(p)
+
         def process_one(item: MaterialItem) -> bool:
             nonlocal touched_code_root, completed_count
             if self._is_cancelled():
@@ -2290,29 +2579,55 @@ class CourseDownloader:
             if self._is_cancelled():
                 self.log("  Download cancelled by user.")
 
-        # Consolidate Code/ workspace: remove any remaining nested IDE junk and write single root Code/.gitignore
-        if touched_code_root and not self._is_cancelled():
+        # Consolidate Code/ workspace: remove nested IDE junk, write Code/.gitignore, and unify Java source root
+        if not self._is_cancelled():
             code_root_rel = self._category_root_name(course_dir, "Code")
             code_root = _dir_from_rel(code_root_rel) if code_root_rel else self._find_existing_subfolder(course_dir, "Code")
             if code_root is not None and code_root.exists():
-                rep = clean_ide_artifacts(code_root, dry_run=False, write_root_gitignore=True)
-                stats["ide_cleaned"]["dirs"] += len(rep["deleted_dirs"])
-                stats["ide_cleaned"]["files"] += len(rep["deleted_files"])
-                gi = code_root / ".gitignore"
-                if gi.exists() and gi not in self.created_paths:
-                    self.created_paths.append(gi)
-                if stats["ide_cleaned"]["dirs"] or stats["ide_cleaned"]["files"]:
-                    self.log(
-                        f"  [IDE Cleanup] Removed {stats['ide_cleaned']['dirs']} redundant IDE folders & "
-                        f"{stats['ide_cleaned']['files']} redundant IDE files; consolidated Code/.gitignore"
-                    )
-                pkg_rep = normalize_java_packages(code_root, sanitize_names=True)
-                if pkg_rep["updated"] or pkg_rep["imports_updated"]:
-                    self.log(
-                        f"  [Java Packages] Synced package declarations for {pkg_rep['updated']} Java file(s)"
-                        + (f" & updated {pkg_rep['imports_updated']} internal import(s)" if pkg_rep["imports_updated"] else "")
-                        + f" under {code_root.name}/"
-                    )
+                if touched_code_root:
+                    rep = clean_ide_artifacts(code_root, dry_run=False, write_root_gitignore=True)
+                    stats["ide_cleaned"]["dirs"] += len(rep["deleted_dirs"])
+                    stats["ide_cleaned"]["files"] += len(rep["deleted_files"])
+                    gi = code_root / ".gitignore"
+                    if gi.exists() and gi not in self.created_paths:
+                        self.created_paths.append(gi)
+                    if stats["ide_cleaned"]["dirs"] or stats["ide_cleaned"]["files"]:
+                        self.log(
+                            f"  [IDE Cleanup] Removed {stats['ide_cleaned']['dirs']} redundant IDE folders & "
+                            f"{stats['ide_cleaned']['files']} redundant IDE files; consolidated Code/.gitignore"
+                        )
+                pkg_rep = normalize_java_packages(
+                    code_root, sanitize_names=True, course_dir=course_dir, write_ide_config=True
+                )
+                for p_str in pkg_rep.get("ide_configs_written", []):
+                    p_obj = Path(p_str)
+                    if p_obj not in self.created_paths:
+                        self.created_paths.append(p_obj)
+                if pkg_rep["scanned"] == 0 and pre_written_ide_cfgs:
+                    # Course turned out to have archives under Code/ with 0 .java files (e.g. Python/C++)
+                    for p_cfg in pre_written_ide_cfgs:
+                        try:
+                            if p_cfg.is_file():
+                                data = json.loads(p_cfg.read_text(encoding="utf-8"))
+                                if isinstance(data, dict) and set(data.keys()).issubset(
+                                    {"java.project.sourcePaths", "java.project.outputPath", "java.project.referencedLibraries"}
+                                ):
+                                    p_cfg.unlink(missing_ok=True)
+                                    if p_cfg.parent.is_dir() and not any(p_cfg.parent.iterdir()):
+                                        p_cfg.parent.rmdir()
+                        except Exception:
+                            pass
+                if pkg_rep["updated"] or pkg_rep["imports_updated"] or pkg_rep["public_type_renames"] or pkg_rep["ide_configs_written"]:
+                    details = []
+                    if pkg_rep["updated"]:
+                        details.append(f"synced {pkg_rep['updated']} package header(s)")
+                    if pkg_rep["imports_updated"]:
+                        details.append(f"updated {pkg_rep['imports_updated']} internal import(s)")
+                    if pkg_rep["public_type_renames"]:
+                        details.append(f"aligned {pkg_rep['public_type_renames']} public class filename(s)")
+                    if pkg_rep["ide_configs_written"]:
+                        details.append(f"configured VS Code Java source root ({code_root.name}/)")
+                    self.log(f"  [Java Packages] " + ", ".join(details))
 
         # Optional: Download Past Exam Papers from the selected university's exam library
         if past_papers_range and not self._is_cancelled():
