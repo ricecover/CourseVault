@@ -41,7 +41,7 @@
 - **Sync Diff (`Check updates`)**: Scans enrolled courses against your local archive and lights up `+N new` badges on courses with freshly uploaded files.
 - **Calendar Deadlines Export (`Deadlines .ics`)**: Exports assignment and quiz due dates as standards-compliant RFC 5545 `.ics` files (with 24-hour reminders) for Apple Calendar, Google Calendar, or Outlook.
 - **Rich Markdown & AI / NotebookLM Study Packs**: Automatically archives Course Syllabus, Announcements, Assignment Instructions, Canvas Wiki Pages, Discussions, `Course_Index.md`, and a combined `NotebookLM_Study_Pack.md` dossier.
-- **Smart Code, Unified Java Source Root & Multi-IDE Cleanup**: Unpacks `.zip / .jar / .tar.* / .7z / .rar`, organizes code under one unified `Code/` source root with space-free, package-legal folders (`Code/{Lecture, Lab, Tutorial, Assignment}/<Unit>`), automatically writes/syncs exact `package <subpath>;` declarations (above Javadoc), aligns `public class` filenames, rewrites internal & `src/`↔`test/` sibling `import`s, generates `.vscode/settings.json` (`java.project.sourcePaths`) at both `<Course Root>` and `Code/` so VS Code / JDT.LS never splits source roots or throws red package errors, preserves self-managed Maven/Gradle sub-projects, strips nested `.idea/`, `out/`, `*.iml`, `.vscode/`, `__pycache__/` junk, and writes a consolidated `Code/.gitignore`.
+- **Smart Code, Multi-Language Workspace Config & Multi-IDE Cleanup**: Unpacks `.zip / .jar / .tar.* / .7z / .rar`, organizes code under one unified `Code/` root (`Code/{Lecture, Lab, Tutorial, Assignment}/<Unit>`), applies language-aware naming (strict identifiers for Java/Kotlin/Python/Scala; preserves kebab-case & `.d.ts` for JS/TS/Web/C/C++/Go/Rust), protects self-managed build projects (`pom.xml`, `build.gradle`, `package.json`, `Cargo.toml`, `go.mod`, `CMakeLists.txt`, `Makefile`, `pyproject.toml`, `*.csproj`), syncs standalone Java/Kotlin `package` & `import` declarations and C/C++ `#include` header renames, generates tailored `.vscode/settings.json` at both `<Course Root>` and `Code/` (`java.project.sourcePaths`, `python.analysis.extraPaths` + `PYTHONPATH`, `C_Cpp.default.includePath`, `rust-analyzer.linkedProjects`), strips nested IDE junk, and writes a consolidated `Code/.gitignore`.
 - **Local Study Library & SHA-256 Duplicate Finder**: Search across all downloaded courses, open or reveal files in Explorer, and safely move exact SHA-256 duplicate files to the Recycle Bin.
 - **Resilient & Safe**: Up to 3× concurrent downloads with exponential backoff on HTTP 429/5xx, large-file skip filter (`50 / 100 / 250 MB`), Windows `MAX_PATH` (>235 char) filename protection, instant Cancel, and a structured mineral-pigment Activity Logger (`墨录`).
 
@@ -77,6 +77,9 @@ python canvas_downloader.py
 ```bash
 # Dry-check redundant IDE files inside an existing Code folder (non-destructive)
 python canvas_downloader.py --dry-check-ide "/path/to/Course/Code"
+
+# Configure unified multi-language source root & VS Code settings (Java, Kotlin, Python, C/C++, Rust, JS/TS)
+python canvas_downloader.py --configure-workspace "/path/to/Course"
 
 # Unify Java package & internal import declarations under an existing Code/ folder
 python canvas_downloader.py --fix-java-packages "/path/to/Course/Code"

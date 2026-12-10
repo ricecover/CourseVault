@@ -246,16 +246,35 @@ def sanitize_code_rel_folder(rel_folder: str, keep_numbered_root: bool = False) 
     return "/".join(out)
 
 
+STRICT_IDENTIFIER_CODE_EXTS = {".java", ".kt", ".py", ".pyw", ".scala"}
+
+CPP_HEADER_EXTS = {".h", ".hpp", ".hh", ".hxx"}
+CPP_SOURCE_EXTS = {".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"}
+
+MANAGED_PROJECT_EXACT_MARKERS = {
+    # JVM
+    "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+    # JS / TS
+    "package.json", "tsconfig.json", "jsconfig.json",
+    # Python
+    "pyproject.toml", "setup.py", "setup.cfg",
+    # C / C++
+    "cmakelists.txt", "makefile", "gnumakefile", "meson.build",
+    # Rust / Go
+    "cargo.toml", "go.mod",
+}
+MANAGED_PROJECT_SUFFIX_MARKERS = (".csproj", ".fsproj", ".vbproj", ".sln")
+
+
 def sanitize_code_filename(raw: str) -> str:
     """
-    Ensure a coding source file has NO spaces and a legal identifier stem while preserving
-    its exact extension and keeping already-valid names (e.g. BinaryTree.java, main.py) untouched.
-    Examples:
-      'BinaryTree.java'              -> 'BinaryTree.java'
-      'Hello World (v2).java'        -> 'Hello_World_v2.java'
-      'my-lab 1 script.py'           -> 'my_lab_1_script.py'
-      '01 starter code.cpp'          -> 'F_01_starter_code.cpp'
-      'class.py'                     -> 'class_file.py'
+    Ensure a coding source file has NO spaces and a legal name while respecting each language's
+    import model:
+      - Package/module identifier languages (.java, .kt, .py, .pyw, .scala): strict [A-Za-z0-9_]
+        identifier stem, no leading digits, no reserved keywords.
+      - Path-based languages (.js, .ts, .tsx, .css, .html, .c, .cpp, .h, .go, .rs, .cs, .yml, ...):
+        remove spaces & illegal chars while preserving kebab-case hyphens ('my-component.tsx')
+        and compound suffixes ('types.d.ts', 'vite.config.ts').
     """
     cleaned = sanitize_filename(raw or "", allow_leading_dot=True)
     if cleaned.lower() in PRESERVED_CODE_FILENAMES or cleaned.startswith("."):
@@ -267,18 +286,27 @@ def sanitize_code_filename(raw: str) -> str:
     if not ext:
         return sanitize_code_package_segment(cleaned)
 
-    # Replace spaces and non-identifier characters in stem with '_'
-    stem = re.sub(r"\s*&\s*", "_", stem)
-    stem = re.sub(r"[^A-Za-z0-9_]+", "_", stem)
-    stem = re.sub(r"_+", "_", stem).strip("_")
-    if not stem:
-        stem = "Main" if ext.lower() == ".java" else "code_file"
-    if stem[0].isdigit():
-        stem = f"F_{stem}"
-    if stem.lower() in CODE_RESERVED_KEYWORDS:
-        stem = f"{stem}_file"
-    # Clean extension too (no spaces)
     ext_clean = re.sub(r"\s+", "", ext)
+    if ext_clean.lower() in STRICT_IDENTIFIER_CODE_EXTS:
+        # Strict identifier stem for Java / Kotlin / Python / Scala modules & classes
+        stem = re.sub(r"\s*&\s*", "_", stem)
+        stem = re.sub(r"[^A-Za-z0-9_]+", "_", stem)
+        stem = re.sub(r"_+", "_", stem).strip("_")
+        if not stem:
+            stem = "Main" if ext_clean.lower() == ".java" else "code_file"
+        if stem[0].isdigit():
+            stem = f"F_{stem}"
+        if stem.lower() in CODE_RESERVED_KEYWORDS:
+            stem = f"{stem}_file"
+        return f"{stem}{ext_clean}"
+
+    # Path-based languages (JS/TS/Web/C/C++/Go/Rust/C#/Config): eliminate spaces while keeping '-' and compound dots
+    stem = re.sub(r"\s*&\s*", "_", stem)
+    stem = re.sub(r"\s+", "_", stem)
+    stem = re.sub(r"[^A-Za-z0-9_.\-]+", "_", stem)
+    stem = re.sub(r"_+", "_", stem).strip("_.")
+    if not stem:
+        stem = "code_file"
     return f"{stem}{ext_clean}"
 
 
@@ -401,7 +429,7 @@ def _find_top_level_public_java_type(text: str) -> Optional[str]:
 
 
 def _merge_json_settings_file(settings_path: Path, updates: dict) -> bool:
-    """Safely merge `updates` into a `.vscode/settings.json` file without losing user keys."""
+    """Safely merge `updates` into a `.vscode/settings.json` file (deep-merging dicts) without losing user keys."""
     existing: dict = {}
     if settings_path.is_file():
         try:
@@ -412,7 +440,17 @@ def _merge_json_settings_file(settings_path: Path, updates: dict) -> bool:
             existing = {}
     changed = False
     for k, v in updates.items():
-        if existing.get(k) != v:
+        if isinstance(v, dict) and isinstance(existing.get(k), dict):
+            sub = dict(existing[k])
+            sub_changed = False
+            for sk, sv in v.items():
+                if sub.get(sk) != sv:
+                    sub[sk] = sv
+                    sub_changed = True
+            if sub_changed:
+                existing[k] = sub
+                changed = True
+        elif existing.get(k) != v:
             existing[k] = v
             changed = True
     if changed or not settings_path.is_file():
@@ -425,17 +463,18 @@ def _merge_json_settings_file(settings_path: Path, updates: dict) -> bool:
 _CODE_DIR_NAME_RE = re.compile(r"^(?:\d+[_.\-\s]+)?(?:source[_\s]*)?codes?$", re.I)
 
 
-def resolve_java_source_root(
+def resolve_code_root(
     target_dir: Path, course_dir: Optional[Path] = None
 ) -> Tuple[Path, Optional[Path]]:
     """
-    Authoritative source-root resolver. Given either a `<Course Root>` or `<Course Root>/Code`
-    (or a standalone project folder), returns `(code_root, inferred_course_dir)`:
+    Authoritative multi-language source-root resolver. Given either `<Course Root>`,
+    `<Course Root>/Code` (or `07_Code`), or a standalone project folder, returns
+    `(code_root, inferred_course_dir)`:
       - Explicit `course_dir` is respected as-is.
       - If `target_dir` is a course folder containing a `Code` / `07_Code` subfolder (and no
-        `.java` files outside it), resolves `(target_dir / Code, target_dir)`.
+        code files outside it), resolves `(target_dir / Code, target_dir)`.
       - If `target_dir` itself is named `Code` / `07_Code`, infers `course_dir = target_dir.parent`.
-      - For standalone Java directories, returns `(target_dir, None)` so the parent folder is untouched.
+      - For standalone code directories, returns `(target_dir, None)` so the parent folder is untouched.
     """
     target = Path(target_dir).resolve()
     if course_dir is not None:
@@ -448,18 +487,19 @@ def resolve_java_source_root(
         ]
         if code_children:
             skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
-            outer_java = False
-            for fp in target.rglob("*.java"):
-                if not fp.is_file():
+            outer_code = False
+            child_names = {c.name for c in code_children}
+            for fp in target.rglob("*"):
+                if not fp.is_file() or fp.suffix.lower() not in CODE_EXTENSIONS:
                     continue
                 rel_parts = fp.relative_to(target).parts
                 if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
                     continue
-                if rel_parts and rel_parts[0] in {c.name for c in code_children}:
+                if rel_parts and rel_parts[0] in child_names:
                     continue
-                outer_java = True
+                outer_code = True
                 break
-            if not outer_java:
+            if not outer_code:
                 return code_children[0].resolve(), target
 
     if _CODE_DIR_NAME_RE.match(target.name) and target.parent.exists() and target.parent != target:
@@ -468,69 +508,313 @@ def resolve_java_source_root(
     return target, None
 
 
-def write_unified_java_ide_config(code_root: Path, course_dir: Optional[Path] = None) -> dict:
+resolve_java_source_root = resolve_code_root
+
+
+def _find_managed_project_roots(code_root: Path) -> List[Path]:
     """
-    Write authoritative IDE source-root configuration so VS Code (Red Hat JDT.LS), Cursor,
-    and other editors treat `code_root` (e.g. `Code/`) as ONE single unified Java source root
-    whether the user opens `<Course Root>` OR `<Course Root>/Code` directly.
+    Detect self-managed build/package project roots (Maven, Gradle, npm/TS, Cargo, Go, CMake/Make,
+    Python pyproject/setup, .NET csproj/sln) inside `code_root` so their internal layout is preserved.
     """
-    code_root, course_dir = resolve_java_source_root(code_root, course_dir=course_dir)
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__", ".venv", "venv"}
+    roots: List[Path] = []
+    seen = set()
+    for fp in sorted(code_root.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel_parts = fp.relative_to(code_root).parts
+        if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
+            continue
+        nl = fp.name.lower()
+        if nl in MANAGED_PROJECT_EXACT_MARKERS or any(nl.endswith(s) for s in MANAGED_PROJECT_SUFFIX_MARKERS):
+            rp = fp.parent.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                roots.append(rp)
+    return roots
+
+
+def _is_inside_roots(path: Path, roots: List[Path], strict_descendant: bool = False) -> bool:
+    if not roots:
+        return False
+    rp = path.resolve()
+    for mb in roots:
+        if strict_descendant:
+            if mb in rp.parents:
+                return True
+        else:
+            if rp == mb or mb in rp.parents:
+                return True
+    return False
+
+
+def detect_code_languages(code_root: Path) -> set:
+    """Detect all programming language families present inside `code_root`."""
+    langs = set()
+    if not code_root.exists() or not code_root.is_dir():
+        return langs
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__", ".venv", "venv"}
+    for fp in code_root.rglob("*"):
+        if not fp.is_file():
+            continue
+        rel_parts = fp.relative_to(code_root).parts
+        if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
+            continue
+        ext = fp.suffix.lower()
+        nl = fp.name.lower()
+        if ext == ".java":
+            langs.add("java")
+        elif ext in {".kt", ".kts"}:
+            langs.add("kotlin")
+        elif ext in {".py", ".pyw", ".ipynb"} or nl in {"pyproject.toml", "setup.py", "requirements.txt"}:
+            langs.add("python")
+        elif ext in CPP_SOURCE_EXTS or nl in {"cmakelists.txt", "makefile"}:
+            langs.add("cpp")
+        elif ext == ".rs" or nl == "cargo.toml":
+            langs.add("rust")
+        elif ext == ".go" or nl == "go.mod":
+            langs.add("go")
+        elif ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"} or nl in {"package.json", "tsconfig.json"}:
+            langs.add("web")
+        elif ext == ".cs" or nl.endswith((".csproj", ".sln")):
+            langs.add("csharp")
+    return langs
+
+
+def _collect_python_extra_paths(code_root: Path, base_dir: Path, max_paths: int = 48) -> List[str]:
+    """Collect relative Python source roots (`Code/`, `src/`, and module directories) for Pylance/Pyright."""
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__", ".venv", "venv"}
+    ordered: List[str] = []
+    seen = set()
+
+    def _add(p: Path):
+        if len(ordered) >= max_paths:
+            return
+        try:
+            rel = p.resolve().relative_to(base_dir.resolve()).as_posix()
+        except ValueError:
+            return
+        val = rel if rel else "."
+        if val not in seen:
+            seen.add(val)
+            ordered.append(val)
+
+    _add(code_root)
+    # Prioritize explicit `src/` directories first
+    for dp in sorted(code_root.rglob("src")):
+        if dp.is_dir():
+            rel_parts = dp.relative_to(code_root).parts
+            if not any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts):
+                _add(dp)
+    # Add unit directories containing `.py` files so sibling local imports (`import helper`) resolve cleanly
+    py_dirs = sorted(
+        {
+            fp.parent
+            for fp in code_root.rglob("*.py")
+            if fp.is_file()
+            and not any(part.startswith(".") or part.lower() in skip_dirs for part in fp.relative_to(code_root).parts[:-1])
+        },
+        key=lambda d: (len(d.parts), str(d).lower()),
+    )
+    for d in py_dirs:
+        # If a directory is a Python package (`__init__.py`), add its parent so `import pkg.mod` resolves
+        if (d / "__init__.py").is_file() and d != code_root:
+            _add(d.parent)
+        _add(d)
+    return ordered
+
+
+def _collect_cpp_include_paths(code_root: Path, base_dir: Path, max_paths: int = 48) -> List[str]:
+    """Collect `${workspaceFolder}/...` include paths for C/C++ IntelliSense."""
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
+    ordered: List[str] = []
+    seen = set()
+
+    def _ws_rel(p: Path) -> Optional[str]:
+        try:
+            rel = p.resolve().relative_to(base_dir.resolve()).as_posix()
+        except ValueError:
+            return None
+        return f"${{workspaceFolder}}/{rel}" if rel else "${workspaceFolder}"
+
+    def _add_str(s: Optional[str]):
+        if s and s not in seen and len(ordered) < max_paths:
+            seen.add(s)
+            ordered.append(s)
+
+    root_tok = _ws_rel(code_root)
+    _add_str(root_tok)
+    if root_tok:
+        _add_str(f"{root_tok}/**")
+    # Add explicit include/inc/header directories
+    hdr_dirs = sorted(
+        {
+            fp.parent
+            for fp in code_root.rglob("*")
+            if fp.is_file()
+            and fp.suffix.lower() in CPP_HEADER_EXTS
+            and not any(part.startswith(".") or part.lower() in skip_dirs for part in fp.relative_to(code_root).parts[:-1])
+        },
+        key=lambda d: (len(d.parts), str(d).lower()),
+    )
+    for d in hdr_dirs:
+        _add_str(_ws_rel(d))
+    return ordered
+
+
+def _collect_cargo_tomls(code_root: Path, base_dir: Path) -> List[str]:
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
+    out: List[str] = []
+    for fp in sorted(code_root.rglob("Cargo.toml")):
+        if not fp.is_file():
+            continue
+        rel_parts = fp.relative_to(code_root).parts
+        if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
+            continue
+        try:
+            out.append(fp.resolve().relative_to(base_dir.resolve()).as_posix())
+        except ValueError:
+            pass
+    return out
+
+
+def _build_vscode_settings_for_base(
+    code_root: Path, base_dir: Path, languages: set
+) -> dict:
+    """Build merged VS Code settings payload for a given workspace root (`base_dir`)."""
+    try:
+        rel_code = code_root.resolve().relative_to(base_dir.resolve()).as_posix()
+    except ValueError:
+        return {}
+    if rel_code.startswith(".."):
+        return {}
+    is_same = (rel_code == "" or rel_code == ".")
+    prefix = "" if is_same else f"{rel_code}/"
+
+    updates: dict = {}
+
+    if "java" in languages:
+        updates["java.project.sourcePaths"] = ["."] if is_same else [rel_code]
+        updates["java.project.outputPath"] = f"{prefix}out"
+        updates["java.project.referencedLibraries"] = [
+            f"{prefix}**/lib/**/*.jar",
+            f"{prefix}**/libs/**/*.jar",
+            "lib/**/*.jar",
+        ]
+
+    if "python" in languages:
+        extra = _collect_python_extra_paths(code_root, base_dir)
+        updates["python.analysis.extraPaths"] = extra
+        updates["python.autoComplete.extraPaths"] = extra
+        py_root_expr = "${workspaceFolder}" if is_same else f"${{workspaceFolder}}/{rel_code}"
+        updates["terminal.integrated.env.windows"] = {"PYTHONPATH": f"{py_root_expr};${{env:PYTHONPATH}}"}
+        updates["terminal.integrated.env.osx"] = {"PYTHONPATH": f"{py_root_expr}:${{env:PYTHONPATH}}"}
+        updates["terminal.integrated.env.linux"] = {"PYTHONPATH": f"{py_root_expr}:${{env:PYTHONPATH}}"}
+
+    if "cpp" in languages:
+        inc = _collect_cpp_include_paths(code_root, base_dir)
+        if inc:
+            updates["C_Cpp.default.includePath"] = inc
+
+    if "rust" in languages:
+        cargos = _collect_cargo_tomls(code_root, base_dir)
+        if cargos:
+            updates["rust-analyzer.linkedProjects"] = cargos
+
+    return updates
+
+
+def write_unified_ide_config(
+    code_root: Path,
+    course_dir: Optional[Path] = None,
+    languages: Optional[set] = None,
+) -> dict:
+    """
+    Write authoritative multi-language VS Code / Cursor workspace settings (`java.project.sourcePaths`,
+    `python.analysis.extraPaths` + `PYTHONPATH`, `C_Cpp.default.includePath`, `rust-analyzer.linkedProjects`)
+    into BOTH `<Course Root>/.vscode/settings.json` and `<Code Root>/.vscode/settings.json` so
+    opening either folder resolves imports, packages, headers, and crates cleanly with zero red squiggles.
+    """
+    code_root, course_dir = resolve_code_root(code_root, course_dir=course_dir)
+    langs = set(languages) if languages is not None else detect_code_languages(code_root)
+    if not langs:
+        return {"written": [], "languages": []}
 
     written: List[str] = []
     # 1. Config inside Code/.vscode/settings.json (when opening Code/ directly)
-    code_settings = code_root / ".vscode" / "settings.json"
-    if _merge_json_settings_file(
-        code_settings,
-        {
-            "java.project.sourcePaths": ["."],
-            "java.project.outputPath": "out",
-            "java.project.referencedLibraries": [
-                "**/lib/**/*.jar",
-                "**/libs/**/*.jar",
-                "lib/**/*.jar",
-            ],
-        },
-    ):
-        written.append(str(code_settings))
+    code_updates = _build_vscode_settings_for_base(code_root, code_root, langs)
+    if code_updates:
+        code_settings = code_root / ".vscode" / "settings.json"
+        if _merge_json_settings_file(code_settings, code_updates):
+            written.append(str(code_settings))
 
-    # 2. Config inside <Course Root>/.vscode/settings.json (when opening the whole course folder!)
+    # 2. Config inside <Course Root>/.vscode/settings.json (when opening the whole course folder)
     if course_dir is not None and course_dir != code_root:
-        try:
-            rel_code = code_root.relative_to(course_dir).as_posix()
-        except ValueError:
-            rel_code = ""
-        if rel_code and not rel_code.startswith(".."):
+        course_updates = _build_vscode_settings_for_base(code_root, course_dir, langs)
+        if course_updates:
             course_settings = course_dir / ".vscode" / "settings.json"
-            if _merge_json_settings_file(
-                course_settings,
-                {
-                    "java.project.sourcePaths": [rel_code],
-                    "java.project.outputPath": f"{rel_code}/out",
-                    "java.project.referencedLibraries": [
-                        f"{rel_code}/**/lib/**/*.jar",
-                        f"{rel_code}/**/libs/**/*.jar",
-                        "lib/**/*.jar",
-                    ],
-                },
-            ):
+            if _merge_json_settings_file(course_settings, course_updates):
                 written.append(str(course_settings))
 
-    return {"written": written}
+    return {"written": written, "languages": sorted(langs)}
 
 
-def _sanitize_code_tree_paths(root_dir: Path) -> dict:
+def write_unified_java_ide_config(code_root: Path, course_dir: Optional[Path] = None) -> dict:
+    """Backward-compatible wrapper that writes Java-specific VS Code source-root settings."""
+    return write_unified_ide_config(code_root, course_dir=course_dir, languages={"java"})
+
+
+def _sync_cpp_header_includes(renamed_headers: List[Tuple[Path, str, str]]) -> int:
+    """Update sibling `#include "old header.h"` references when a space-containing C/C++ header was sanitized."""
+    updated = 0
+    by_dir: Dict[Path, List[Tuple[str, str]]] = {}
+    for parent_dir, old_name, new_name in renamed_headers:
+        by_dir.setdefault(parent_dir, []).append((old_name, new_name))
+    for parent_dir, pairs in by_dir.items():
+        if not parent_dir.is_dir():
+            continue
+        for fp in parent_dir.iterdir():
+            if not fp.is_file() or fp.suffix.lower() not in CPP_SOURCE_EXTS:
+                continue
+            try:
+                txt = fp.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                txt = fp.read_text(encoding="latin-1")
+            except OSError:
+                continue
+            new_txt = txt
+            for old_h, new_h in pairs:
+                pattern = re.compile(
+                    r'(#\s*include\s*")((?:[^"\r\n]*/)?)' + re.escape(old_h) + r'(")'
+                )
+                new_txt = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}{new_h}{m.group(3)}", new_txt)
+            if new_txt != txt:
+                try:
+                    fp.write_text(new_txt, encoding="utf-8")
+                    updated += 1
+                except OSError:
+                    pass
+    return updated
+
+
+def _sanitize_code_tree_paths(root_dir: Path, managed_roots: Optional[List[Path]] = None) -> dict:
     """
-    Ensure every non-hidden subdirectory and code filename under `root_dir` has no spaces
-    and uses legal package/identifier names, and strip boilerplate source-jar META-INF wrappers.
+    Ensure every standalone non-hidden subdirectory and code filename under `root_dir` has no
+    spaces and follows language-appropriate naming rules, strip boilerplate source-jar META-INF
+    wrappers, and NEVER rename files/directories inside self-managed build projects
+    (Maven/Gradle/npm/Cargo/Go/CMake/Make/pyproject/.NET).
     """
-    stats = {"renamed_dirs": 0, "renamed_files": 0}
+    stats: dict = {"renamed_dirs": 0, "renamed_files": 0, "cpp_includes_updated": 0}
     if not root_dir.exists() or not root_dir.is_dir():
         return stats
 
-    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
+    m_roots = managed_roots if managed_roots is not None else _find_managed_project_roots(root_dir)
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__", ".venv", "venv"}
 
     # 0. Remove trivial source-jar META-INF/MANIFEST.MF wrappers (no Main-Class, no services)
     for meta_dir in [p for p in root_dir.rglob("*") if p.is_dir() and p.name.upper() == "META-INF"]:
+        if _is_inside_roots(meta_dir, m_roots, strict_descendant=False):
+            continue
         children = list(meta_dir.rglob("*"))
         files = [c for c in children if c.is_file()]
         if len(files) == 1 and files[0].name.upper() == "MANIFEST.MF":
@@ -541,18 +825,22 @@ def _sanitize_code_tree_paths(root_dir: Path) -> dict:
             except OSError:
                 pass
 
-    # 1. Rename code files (and space-containing files inside code dirs), skipping hidden dot-folders
+    # 1. Rename standalone code files (skipping managed project interiors & hidden dot-folders)
+    renamed_headers: List[Tuple[Path, str, str]] = []
     for fp in sorted([p for p in root_dir.rglob("*") if p.is_file()], key=lambda x: len(x.parts), reverse=True):
         rel_parts = fp.relative_to(root_dir).parts
         if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
             continue
         if fp.name.startswith("."):
             continue
+        if _is_inside_roots(fp, m_roots, strict_descendant=False):
+            continue
         ext = fp.suffix.lower()
         if ext not in CODE_EXTENSIONS and " " not in fp.name:
             continue
         new_name = sanitize_code_filename(fp.name) if ext in CODE_EXTENSIONS else re.sub(r"\s+", "_", fp.name)
         if new_name != fp.name:
+            old_name = fp.name
             target = fp.with_name(new_name)
             if target.exists() and target != fp:
                 stem, sfx = Path(new_name).stem, Path(new_name).suffix
@@ -563,15 +851,24 @@ def _sanitize_code_tree_paths(root_dir: Path) -> dict:
             try:
                 fp.rename(target)
                 stats["renamed_files"] += 1
+                if ext in CPP_HEADER_EXTS:
+                    renamed_headers.append((target.parent, old_name, target.name))
             except OSError:
                 pass
 
-    # 2. Rename directories bottom-up into package-legal identifiers
+    # 1b. Sync sibling C/C++ #include directives BEFORE step 2 renames parent directories
+    if renamed_headers:
+        stats["cpp_includes_updated"] = _sync_cpp_header_includes(renamed_headers)
+
+    # 2. Rename standalone directories bottom-up (skipping managed project interiors)
     for dp in sorted([p for p in root_dir.rglob("*") if p.is_dir()], key=lambda x: len(x.parts), reverse=True):
         rel_parts = dp.relative_to(root_dir).parts
         if any(part.startswith(".") for part in rel_parts):
             continue
         if dp.name.lower() in PRESERVED_CODE_DIR_NAMES or dp.name.lower() in skip_dirs:
+            continue
+        # Never rename directories strictly inside a managed project (e.g. components/my-ui inside package.json)
+        if _is_inside_roots(dp, m_roots, strict_descendant=True):
             continue
         new_dname = sanitize_code_package_segment(dp.name)
         if new_dname != dp.name:
@@ -596,6 +893,173 @@ def _sanitize_code_tree_paths(root_dir: Path) -> dict:
                     pass
 
     return stats
+
+
+def _normalize_kotlin_packages(
+    code_root: Path, managed_roots: Optional[List[Path]] = None
+) -> dict:
+    """Sync standalone `.kt` `package <subpath>` headers & unit-local `import`s (outside Gradle/Maven)."""
+    code_root = Path(code_root).resolve()
+    m_roots = managed_roots if managed_roots is not None else _find_managed_project_roots(code_root)
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
+    rep = {"scanned": 0, "updated": 0, "imports_updated": 0}
+
+    kt_files = []
+    for fp in sorted(code_root.rglob("*.kt")):
+        if not fp.is_file():
+            continue
+        rel_parts = fp.relative_to(code_root).parts
+        if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
+            continue
+        if _is_inside_roots(fp, m_roots, strict_descendant=False):
+            continue
+        kt_files.append(fp)
+
+    rep["scanned"] = len(kt_files)
+    if not kt_files:
+        return rep
+
+    unit_maps: Dict[Path, Dict[str, str]] = {}
+    records = []
+    for fp in kt_files:
+        rel_dir_parts = fp.parent.relative_to(code_root).parts
+        if not rel_dir_parts:
+            continue
+        new_pkg = ".".join(rel_dir_parts)
+        try:
+            raw_text = fp.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raw_text = fp.read_text(encoding="latin-1")
+        masked = _strip_java_comments_keep_len(raw_text)
+        m_decl = re.search(r"\b(?:class|interface|object|fun|val|var|typealias|enum)\b", masked)
+        head = masked[: m_decl.start()] if m_decl else masked
+        m_pkg = re.search(r"(?<![A-Za-z0-9_])package(?:\s+|\.)([A-Za-z_][A-Za-z0-9_.]*)[ \t]*;?", head)
+        pkg_span = (m_pkg.start(), m_pkg.end(), m_pkg.group(1).strip()) if m_pkg else None
+        old_pkg = pkg_span[2] if pkg_span else ""
+        unit_root = fp.parent
+        if old_pkg and new_pkg.endswith("." + old_pkg):
+            cand = fp.parent
+            for _ in range(len(old_pkg.split("."))):
+                cand = cand.parent
+            if code_root in cand.parents or cand == code_root:
+                unit_root = cand
+        if old_pkg and old_pkg != new_pkg:
+            unit_maps.setdefault(unit_root, {})[old_pkg] = new_pkg
+        records.append({"path": fp, "text": raw_text, "pkg_span": pkg_span, "new_pkg": new_pkg, "unit_root": unit_root})
+
+    for rec in records:
+        fp = rec["path"]
+        text = rec["text"]
+        new_pkg = rec["new_pkg"]
+        pkg_span = rec["pkg_span"]
+        eol = "\r\n" if "\r\n" in text else "\n"
+        updated = text
+        expected_stmt = f"package {new_pkg}"
+        if pkg_span is not None:
+            s_i, e_i, _ = pkg_span
+            if updated[s_i:e_i].rstrip(";").strip() != expected_stmt:
+                updated = updated[:s_i] + expected_stmt + updated[e_i:]
+        else:
+            ins = _find_java_insert_offset(updated)
+            prefix, suffix = updated[:ins], updated[ins:]
+            sep_b = "" if (not prefix or prefix.endswith("\n") or prefix == "\ufeff") else eol
+            sep_a = (eol + eol) if suffix and not suffix.startswith(("\r", "\n")) else eol
+            updated = prefix + sep_b + expected_stmt + sep_a + suffix
+
+        local_map: Dict[str, str] = {}
+        cur = rec["unit_root"]
+        while True:
+            if cur in unit_maps:
+                for k, v in unit_maps[cur].items():
+                    local_map.setdefault(k, v)
+            if cur == code_root or cur.parent == cur:
+                break
+            cur = cur.parent
+        if local_map:
+            sorted_maps = sorted(local_map.items(), key=lambda kv: -len(kv[0]))
+            masked = _strip_java_comments_keep_len(updated)
+            edits = []
+            for m in re.finditer(r"(?<![A-Za-z0-9_])import\s+([A-Za-z_][A-Za-z0-9_.]*(?:\.\*)?)", masked):
+                imp = m.group(1)
+                for old_p, new_p in sorted_maps:
+                    if imp.startswith(new_p + ".") or imp == new_p:
+                        break
+                    if imp.startswith(old_p + "."):
+                        edits.append((m.start(), m.end(), f"import {new_p}{imp[len(old_p):]}"))
+                        rep["imports_updated"] += 1
+                        break
+            for s_i, e_i, rep_s in reversed(edits):
+                updated = updated[:s_i] + rep_s + updated[e_i:]
+
+        if updated != text:
+            try:
+                fp.write_text(updated, encoding="utf-8")
+                rep["updated"] += 1
+            except OSError:
+                pass
+    return rep
+
+
+def configure_code_workspace(
+    target_dir: Path,
+    sanitize_names: bool = True,
+    course_dir: Optional[Path] = None,
+    write_ide_config: bool = True,
+) -> dict:
+    """
+    Unified multi-language workspace configurator for `<Course Root>` / `<Course Root>/Code`:
+      - Resolves authoritative `code_root` & `course_dir`.
+      - Detects & protects self-managed build projects (Maven, Gradle, npm/TS, Cargo, Go, CMake/Make,
+        pyproject/setup.py, .NET csproj/sln).
+      - Applies language-aware path sanitization + syncs `#include` for renamed standalone C/C++ headers.
+      - Normalizes standalone Java & Kotlin package/import declarations and public class casing.
+      - Writes unified `.vscode/settings.json` in both `<Course Root>` and `<Code Root>` tailored
+        to every detected language (Java sourcePaths, Python extraPaths + PYTHONPATH, C/C++ includePath,
+        Rust linkedProjects).
+    """
+    code_root, resolved_course_dir = resolve_code_root(target_dir, course_dir=course_dir)
+    report: dict = {
+        "source_root": str(code_root),
+        "course_dir": str(resolved_course_dir) if resolved_course_dir else "",
+        "languages": [],
+        "managed_projects": [],
+        "renamed_dirs": 0,
+        "renamed_files": 0,
+        "cpp_includes_updated": 0,
+        "java": {},
+        "kotlin": {},
+        "ide_configs_written": [],
+    }
+    if not code_root.exists() or not code_root.is_dir():
+        return report
+
+    managed_roots = _find_managed_project_roots(code_root)
+    report["managed_projects"] = [str(p.relative_to(code_root).as_posix()) or "." for p in managed_roots]
+
+    if sanitize_names:
+        r_stats = _sanitize_code_tree_paths(code_root, managed_roots=managed_roots)
+        report["renamed_dirs"] = r_stats["renamed_dirs"]
+        report["renamed_files"] = r_stats["renamed_files"]
+        report["cpp_includes_updated"] = r_stats.get("cpp_includes_updated", 0)
+        # Re-scan managed roots in case an outer wrapper folder above a managed project was sanitized
+        managed_roots = _find_managed_project_roots(code_root)
+        report["managed_projects"] = [str(p.relative_to(code_root).as_posix()) or "." for p in managed_roots]
+
+    langs = detect_code_languages(code_root)
+    report["languages"] = sorted(langs)
+
+    if "java" in langs:
+        report["java"] = normalize_java_packages(
+            code_root, sanitize_names=False, course_dir=resolved_course_dir, write_ide_config=False
+        )
+    if "kotlin" in langs:
+        report["kotlin"] = _normalize_kotlin_packages(code_root, managed_roots=managed_roots)
+
+    if write_ide_config and langs:
+        ide_rep = write_unified_ide_config(code_root, course_dir=resolved_course_dir, languages=langs)
+        report["ide_configs_written"] = ide_rep["written"]
+
+    return report
 
 
 def normalize_java_packages(
@@ -1905,8 +2369,8 @@ class CourseDownloader:
 
     def _sanitize_extracted_code_tree(self, root_dir: Path) -> None:
         """
-        Walk an extracted Code archive bottom-up and ensure all coding source filenames
-        and package subdirectories have no spaces and legal identifier names.
+        Walk an extracted Code archive bottom-up, applying language-aware path sanitization
+        while protecting self-managed build projects and syncing C/C++ #include headers.
         """
         _sanitize_code_tree_paths(root_dir)
 
@@ -2596,38 +3060,50 @@ class CourseDownloader:
                             f"  [IDE Cleanup] Removed {stats['ide_cleaned']['dirs']} redundant IDE folders & "
                             f"{stats['ide_cleaned']['files']} redundant IDE files; consolidated Code/.gitignore"
                         )
-                pkg_rep = normalize_java_packages(
-                    code_root, sanitize_names=True, course_dir=course_dir, write_ide_config=True
-                )
-                for p_str in pkg_rep.get("ide_configs_written", []):
-                    p_obj = Path(p_str)
-                    if p_obj not in self.created_paths:
-                        self.created_paths.append(p_obj)
-                if pkg_rep["scanned"] == 0 and pre_written_ide_cfgs:
-                    # Course turned out to have archives under Code/ with 0 .java files (e.g. Python/C++)
+                # Clean up pre-written Java-only keys if downloaded archives turned out to contain 0 .java files
+                if pre_written_ide_cfgs and "java" not in detect_code_languages(code_root):
+                    java_keys = {"java.project.sourcePaths", "java.project.outputPath", "java.project.referencedLibraries"}
                     for p_cfg in pre_written_ide_cfgs:
                         try:
                             if p_cfg.is_file():
                                 data = json.loads(p_cfg.read_text(encoding="utf-8"))
-                                if isinstance(data, dict) and set(data.keys()).issubset(
-                                    {"java.project.sourcePaths", "java.project.outputPath", "java.project.referencedLibraries"}
-                                ):
-                                    p_cfg.unlink(missing_ok=True)
-                                    if p_cfg.parent.is_dir() and not any(p_cfg.parent.iterdir()):
-                                        p_cfg.parent.rmdir()
+                                if isinstance(data, dict):
+                                    for jk in java_keys:
+                                        data.pop(jk, None)
+                                    if data:
+                                        p_cfg.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                                    else:
+                                        p_cfg.unlink(missing_ok=True)
+                                        if p_cfg.parent.is_dir() and not any(p_cfg.parent.iterdir()):
+                                            p_cfg.parent.rmdir()
                         except Exception:
                             pass
-                if pkg_rep["updated"] or pkg_rep["imports_updated"] or pkg_rep["public_type_renames"] or pkg_rep["ide_configs_written"]:
-                    details = []
-                    if pkg_rep["updated"]:
-                        details.append(f"synced {pkg_rep['updated']} package header(s)")
-                    if pkg_rep["imports_updated"]:
-                        details.append(f"updated {pkg_rep['imports_updated']} internal import(s)")
-                    if pkg_rep["public_type_renames"]:
-                        details.append(f"aligned {pkg_rep['public_type_renames']} public class filename(s)")
-                    if pkg_rep["ide_configs_written"]:
-                        details.append(f"configured VS Code Java source root ({code_root.name}/)")
-                    self.log(f"  [Java Packages] " + ", ".join(details))
+
+                ws_rep = configure_code_workspace(
+                    code_root, sanitize_names=True, course_dir=course_dir, write_ide_config=True
+                )
+                for p_str in ws_rep.get("ide_configs_written", []):
+                    p_obj = Path(p_str)
+                    if p_obj not in self.created_paths:
+                        self.created_paths.append(p_obj)
+                j_rep = ws_rep.get("java") or {}
+                k_rep = ws_rep.get("kotlin") or {}
+                details = []
+                if j_rep.get("updated"):
+                    details.append(f"synced {j_rep['updated']} Java package header(s)")
+                if j_rep.get("imports_updated"):
+                    details.append(f"updated {j_rep['imports_updated']} Java import(s)")
+                if j_rep.get("public_type_renames"):
+                    details.append(f"aligned {j_rep['public_type_renames']} Java public class filename(s)")
+                if k_rep.get("updated"):
+                    details.append(f"synced {k_rep['updated']} Kotlin package header(s)")
+                if ws_rep.get("cpp_includes_updated"):
+                    details.append(f"updated {ws_rep['cpp_includes_updated']} C/C++ #include(s)")
+                if ws_rep.get("ide_configs_written"):
+                    lang_lbl = "/".join(ws_rep.get("languages") or [])
+                    details.append(f"configured VS Code workspace ({lang_lbl or code_root.name})")
+                if details:
+                    self.log("  [Code Workspace] " + ", ".join(details))
 
         # Optional: Download Past Exam Papers from the selected university's exam library
         if past_papers_range and not self._is_cancelled():
@@ -3176,6 +3652,10 @@ def _make_log_entry(line: str) -> Optional[dict]:
         elif btag_low == "java packages":
             kind = "ide"
             tag = "Java Pkg"
+            message = rest or clean
+        elif btag_low == "code workspace":
+            kind = "ide"
+            tag = "Workspace"
             message = rest or clean
         elif btag_low == "markdown":
             kind = "saved"
@@ -4225,6 +4705,7 @@ def main():
     parser.add_argument("--past-papers-from", type=int, default=None, help="Start year for PolyU Library past papers")
     parser.add_argument("--past-papers-to", type=int, default=None, help="End year for PolyU Library past papers")
     parser.add_argument("--dry-check-ide", help="Run a non-destructive IDE cleanup dry-check on a directory")
+    parser.add_argument("--configure-workspace", help="Configure unified multi-language source root & VS Code settings (Java, Kotlin, Python, C/C++, Rust, JS/TS)")
     parser.add_argument("--fix-java-packages", help="Normalize Java package & internal import declarations under a unified Code/ source root")
     parser.add_argument(
         "--recycle-test-files",
@@ -4239,6 +4720,11 @@ def main():
         rep = clean_ide_artifacts(Path(args.dry_check_ide), dry_run=True)
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         sys.exit(0 if rep["safe"] else 2)
+
+    if args.configure_workspace:
+        rep = configure_code_workspace(Path(args.configure_workspace), sanitize_names=True)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        sys.exit(0)
 
     if args.fix_java_packages:
         rep = normalize_java_packages(Path(args.fix_java_packages), sanitize_names=True)
