@@ -1,6 +1,7 @@
 # Changelog
 
 ## v4.0 — Multi-University Exam Engine, User-Chosen Storage & Smart Study Suite
+- **Package-Safe Code Naming**: Coding files and `Code/` package subfolders are automatically normalized to space-free, legal package/identifier names (e.g., `Code/Lecture/Lecture_7_8`, `Code/Assignment/Group_Project`, `Hello_World.java`, `F_01_lab.py`) across standalone downloads, extracted code archives, custom folders, and inline renames.
 - **University Selector & Confirmation Flow**: Guided Sign-In with 22+ built-in universities across Hong Kong, North America, Asia-Pacific, and the UK (plus Custom University), dynamic platform picker, confirmation card, and 1-click saved profiles.
 - **Multi-University Past Exam Papers Engine (`past_papers.py`)**: Replaced PolyU-only downloader with pluggable adapters (`PolyUExamLibraryClient`, `DSpaceExamLibraryClient` supporting DSpace Classic + DSpace 7/8 REST, `BerkeleyHKNExamClient`, `MITOCWExamClient`, `WebExamBankClient`) and live Post-Login Past Papers source attribution.
 - **User-Chosen Save Folder**: Removed hardcoded default `D:\UniversityMaterials`; users explicitly choose their destination folder on their PC via the native folder picker.

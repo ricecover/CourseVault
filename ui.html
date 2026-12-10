@@ -5101,6 +5101,14 @@
                 if (dotIdx > 0 && !finalNm.includes(".")) {
                   finalNm += it.filename.slice(dotIdx);
                 }
+                if (it.category === "Code" && !it.is_archive) {
+                  const d = finalNm.lastIndexOf(".");
+                  const stemRaw = d > 0 ? finalNm.slice(0, d) : finalNm;
+                  const extRaw = d > 0 ? finalNm.slice(d).replace(/\s+/g, "") : "";
+                  let stem = stemRaw.replace(/\s*&\s*/g, "_").replace(/[^A-Za-z0-9_]+/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "") || (extRaw.toLowerCase() === ".java" ? "Main" : "code_file");
+                  if (/^\d/.test(stem)) stem = "F_" + stem;
+                  finalNm = stem + extRaw;
+                }
                 state.previewCustomFilenames[fid] = finalNm;
               } else if (!raw || raw === it.filename) {
                 if (isRenamed) {

@@ -177,6 +177,111 @@ def sanitize_custom_layout(raw: Optional[dict]) -> dict:
     return base
 
 
+CODE_RESERVED_KEYWORDS = {
+    # Java / Python / C / C++ / JS / Go / Rust keywords illegal as package or module identifiers
+    "abstract", "and", "as", "assert", "async", "await", "boolean", "break", "byte",
+    "case", "catch", "char", "class", "const", "continue", "def", "default", "del",
+    "do", "double", "elif", "else", "enum", "except", "extends", "false", "final",
+    "finally", "float", "for", "from", "func", "global", "goto", "if", "implements",
+    "import", "in", "instanceof", "int", "interface", "is", "lambda", "long", "match",
+    "native", "new", "none", "nonlocal", "not", "null", "or", "package", "pass",
+    "private", "protected", "public", "raise", "return", "short", "static", "strictfp",
+    "struct", "super", "switch", "synchronized", "this", "throw", "throws", "transient",
+    "true", "try", "type", "var", "void", "volatile", "while", "with", "yield",
+}
+
+PRESERVED_CODE_FILENAMES = {
+    "makefile", "dockerfile", "cmakelists.txt", ".gitignore", ".gitattributes",
+    ".editorconfig", ".env", "pom.xml", "build.gradle", "build.gradle.kts",
+    "settings.gradle", "settings.gradle.kts", "package.json", "package-lock.json",
+    "tsconfig.json", "cargo.toml", "cargo.lock", "go.mod", "go.sum",
+    "requirements.txt", "pyproject.toml", "setup.py", "setup.cfg", "readme.md",
+}
+
+PRESERVED_CODE_DIR_NAMES = {
+    "meta-inf", "web-inf", "node_modules", "__pycache__",
+}
+
+
+def sanitize_code_package_segment(raw: str) -> str:
+    """
+    Convert a folder segment under Code/ into a legal, space-free package/module identifier
+    (safe for Java packages, Python packages, C++/Go/Rust workspaces, and IDEs).
+    Examples:
+      'Lecture 7 & 8'          -> 'Lecture_7_8'
+      'Lab 1'                  -> 'Lab_1'
+      'Group Project'          -> 'Group_Project'
+      'Assignment 1 (Starter)' -> 'Assignment_1_Starter'
+      '2025 Lab 1'             -> 'pkg_2025_Lab_1'
+      'default'                -> 'default_pkg'
+    """
+    text = html_lib.unescape(raw or "").strip()
+    if text.lower() in PRESERVED_CODE_DIR_NAMES:
+        return text
+    # Collapse '&' cleanly so 'Lecture 7 & 8' -> 'Lecture_7_8'
+    text = re.sub(r"\s*&\s*", "_", text)
+    # Replace spaces, hyphens, parentheses, dots, and any non-identifier chars with '_'
+    text = re.sub(r"[^A-Za-z0-9_]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    if not text:
+        return "pkg"
+    if text[0].isdigit():
+        text = f"pkg_{text}"
+    if text.lower() in CODE_RESERVED_KEYWORDS:
+        text = f"{text}_pkg"
+    return text
+
+
+def sanitize_code_rel_folder(rel_folder: str, keep_numbered_root: bool = False) -> str:
+    """Sanitize every segment in a relative Code/ folder path so it has no spaces and is package-legal."""
+    norm = normalize_rel_folder(rel_folder)
+    if not norm:
+        return ""
+    out: List[str] = []
+    for idx, seg in enumerate(norm.split("/")):
+        if idx == 0 and keep_numbered_root and re.match(r"^\d+_[A-Za-z][A-Za-z0-9_]*$", seg):
+            out.append(seg)
+        else:
+            out.append(sanitize_code_package_segment(seg))
+    return "/".join(out)
+
+
+def sanitize_code_filename(raw: str) -> str:
+    """
+    Ensure a coding source file has NO spaces and a legal identifier stem while preserving
+    its exact extension and keeping already-valid names (e.g. BinaryTree.java, main.py) untouched.
+    Examples:
+      'BinaryTree.java'              -> 'BinaryTree.java'
+      'Hello World (v2).java'        -> 'Hello_World_v2.java'
+      'my-lab 1 script.py'           -> 'my_lab_1_script.py'
+      '01 starter code.cpp'          -> 'F_01_starter_code.cpp'
+      'class.py'                     -> 'class_file.py'
+    """
+    cleaned = sanitize_filename(raw or "", allow_leading_dot=True)
+    if cleaned.lower() in PRESERVED_CODE_FILENAMES or cleaned.startswith("."):
+        return cleaned.replace(" ", "_")
+
+    p = Path(cleaned)
+    ext = p.suffix
+    stem = p.stem
+    if not ext:
+        return sanitize_code_package_segment(cleaned)
+
+    # Replace spaces and non-identifier characters in stem with '_'
+    stem = re.sub(r"\s*&\s*", "_", stem)
+    stem = re.sub(r"[^A-Za-z0-9_]+", "_", stem)
+    stem = re.sub(r"_+", "_", stem).strip("_")
+    if not stem:
+        stem = "Main" if ext.lower() == ".java" else "code_file"
+    if stem[0].isdigit():
+        stem = f"F_{stem}"
+    if stem.lower() in CODE_RESERVED_KEYWORDS:
+        stem = f"{stem}_file"
+    # Clean extension too (no spaces)
+    ext_clean = re.sub(r"\s+", "", ext)
+    return f"{stem}{ext_clean}"
+
+
 def safe_dest_path(dest: Path, max_len: int = 235) -> Path:
     """Prevent Windows MAX_PATH failures by trimming overly long filenames while preserving extension."""
     s = str(dest)
@@ -787,12 +892,19 @@ class CourseDownloader:
 
         if preset == "module":
             mod_name = self._extract_module_folder(item)
-            return normalize_rel_folder(f"{mod_name}/{stem}" if is_arc else mod_name)
+            raw_rel = f"{mod_name}/{stem}" if is_arc else mod_name
+            return sanitize_code_rel_folder(raw_rel) if item.category == "Code" else normalize_rel_folder(raw_rel)
 
         cat_name = self._category_root_name(course_dir, item.category)
+        keep_num_root = preset == "numbered"
 
         if preset == "flat":
-            return normalize_rel_folder(f"{cat_name}/{stem}" if is_arc else cat_name)
+            raw_rel = f"{cat_name}/{stem}" if is_arc else cat_name
+            return (
+                sanitize_code_rel_folder(raw_rel, keep_numbered_root=keep_num_root)
+                if item.category == "Code"
+                else normalize_rel_folder(raw_rel)
+            )
 
         group_units = True if preset in ("smart", "numbered") else bool(self.custom_layout.get("group_units", True))
         split_code = True if preset in ("smart", "numbered") else bool(self.custom_layout.get("split_code_tracks", True))
@@ -801,8 +913,8 @@ class CourseDownloader:
             if item.category == "Code":
                 if split_code:
                     track, unit = self.classify_code_subpath(item)
-                    return normalize_rel_folder(f"{cat_name}/{track}/{unit}")
-                return normalize_rel_folder(f"{cat_name}/{stem}")
+                    return sanitize_code_rel_folder(f"{cat_name}/{track}/{unit}", keep_numbered_root=keep_num_root)
+                return sanitize_code_rel_folder(f"{cat_name}/{stem}", keep_numbered_root=keep_num_root)
             if item.category in GROUPABLE_DOC_CATEGORIES and group_units:
                 grp = self.extract_unit_group(item, item.category) or stem
                 return normalize_rel_folder(f"{cat_name}/{grp}")
@@ -811,8 +923,8 @@ class CourseDownloader:
         if item.category == "Code":
             if split_code:
                 track, unit = self.classify_code_subpath(item)
-                return normalize_rel_folder(f"{cat_name}/{track}/{unit}")
-            return normalize_rel_folder(cat_name)
+                return sanitize_code_rel_folder(f"{cat_name}/{track}/{unit}", keep_numbered_root=keep_num_root)
+            return sanitize_code_rel_folder(cat_name, keep_numbered_root=keep_num_root)
 
         if item.category in GROUPABLE_DOC_CATEGORIES and group_units:
             grp = self.extract_unit_group(item, item.category)
@@ -991,35 +1103,37 @@ class CourseDownloader:
 
     def classify_code_subpath(self, item: MaterialItem) -> Tuple[str, str]:
         """
-        Divide Code into (track, unit_folder):
+        Divide Code into package-legal, space-free (track, unit_folder):
         - track in {'Lecture', 'Lab', 'Tutorial', 'Assignment', 'Other'}
-        - unit_folder e.g. 'Lecture 3', 'Lecture 7 & 8', 'Lab 7', 'Tutorial 5', 'Assignment 1', 'Group Project'
+        - unit_folder e.g. 'Lecture_3', 'Lecture_7_8', 'Lab_7', 'Tutorial_5', 'Assignment_1', 'Group_Project'
         """
         name_tok = _norm_tokens(item.filename)
         ctx_tok = _norm_tokens(item.context or "")
         combined = f"{name_tok} {ctx_tok}".strip()
-        stem = archive_stem(item.filename) if is_archive_filename(item.filename) else sanitize_filename(Path(item.filename).stem)
+        stem = sanitize_code_package_segment(
+            archive_stem(item.filename) if is_archive_filename(item.filename) else Path(item.filename).stem
+        )
 
         def _numbered(prefix_re: str, label: str) -> Optional[str]:
             for txt in (name_tok, ctx_tok):
                 # Pair / range like Lecture7and8Code, Lecture 7/8, Lecture 10-11
                 m_pair = re.search(rf"\b(?:{prefix_re})\s*0*(\d+)\s*(?:and|&|to)\s*0*(\d+)(?!\d)", txt)
                 if m_pair:
-                    return f"{label} {int(m_pair.group(1))} & {int(m_pair.group(2))}"
+                    return f"{label}_{int(m_pair.group(1))}_{int(m_pair.group(2))}"
                 # Slash range in raw context like "Lecture 7/8" or "Lecture 10/11"
                 raw_txt = (item.filename if txt is name_tok else item.context or "").lower()
                 m_slash = re.search(rf"\b(?:{prefix_re})\s*0*(\d+)\s*/\s*0*(\d+)(?!\d)", raw_txt)
                 if m_slash:
-                    return f"{label} {int(m_slash.group(1))} & {int(m_slash.group(2))}"
+                    return f"{label}_{int(m_slash.group(1))}_{int(m_slash.group(2))}"
                 m_one = re.search(rf"\b(?:{prefix_re})\s*0*(\d+)(?!\d)", txt)
                 if m_one:
-                    return f"{label} {int(m_one.group(1))}"
+                    return f"{label}_{int(m_one.group(1))}"
             return None
 
         # 1. Assignment / Homework / Project code
         asgn_group = self.extract_assignment_group(item)
         if item.source == "assignment" or asgn_group:
-            return ("Assignment", asgn_group or stem)
+            return ("Assignment", sanitize_code_package_segment(asgn_group) if asgn_group else stem)
 
         # 2. Lab code (strictly separated from Tutorial!)
         if re.search(r"\b(lab\s*\d*|labs|laboratory|workshop|practical)", name_tok) or (
@@ -1211,6 +1325,50 @@ class CourseDownloader:
                             pass
                         self._decompose_nested_archives(sub_dest, depth=depth + 1)
 
+    def _sanitize_extracted_code_tree(self, root_dir: Path) -> None:
+        """
+        Walk an extracted Code archive bottom-up and ensure all coding source filenames
+        and package subdirectories have no spaces and legal identifier names.
+        """
+        # 1. Rename coding files first (preserving build/config filenames and non-code resources)
+        for fp in sorted([p for p in root_dir.rglob("*") if p.is_file()], key=lambda x: len(x.parts), reverse=True):
+            ext = fp.suffix.lower()
+            if ext not in CODE_EXTENSIONS and " " not in fp.name:
+                continue
+            if ext in CODE_EXTENSIONS:
+                new_name = sanitize_code_filename(fp.name)
+            else:
+                # For non-code files inside a Code project that still have spaces, replace spaces with '_'
+                new_name = re.sub(r"\s+", "_", fp.name)
+            if new_name != fp.name:
+                target = fp.with_name(new_name)
+                if target.exists() and target != fp:
+                    stem, sfx = Path(new_name).stem, Path(new_name).suffix
+                    idx = 2
+                    while fp.with_name(f"{stem}_{idx}{sfx}").exists():
+                        idx += 1
+                    target = fp.with_name(f"{stem}_{idx}{sfx}")
+                try:
+                    fp.rename(target)
+                except OSError:
+                    pass
+
+        # 2. Rename subdirectories bottom-up into package-legal identifiers
+        for dp in sorted([p for p in root_dir.rglob("*") if p.is_dir()], key=lambda x: len(x.parts), reverse=True):
+            if dp.name.lower() in PRESERVED_CODE_DIR_NAMES or dp.name.startswith("."):
+                continue
+            new_dname = sanitize_code_package_segment(dp.name)
+            if new_dname != dp.name:
+                target = dp.with_name(new_dname)
+                if target.exists() and target != dp:
+                    self._copy_tree_contents(dp, target)
+                    shutil.rmtree(dp, ignore_errors=True)
+                else:
+                    try:
+                        dp.rename(target)
+                    except OSError:
+                        pass
+
     def _copy_tree_contents(self, src_dir: Path, dest_dir: Path) -> int:
         copied = 0
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1285,19 +1443,24 @@ class CourseDownloader:
 
         for it in filtered:
             is_arc = is_archive_filename(it.filename)
+            is_code_file = (not is_arc) and (
+                it.category == "Code" or Path(it.filename).suffix.lower() in CODE_EXTENSIONS
+            )
+            display_filename = sanitize_code_filename(it.filename) if is_code_file else it.filename
             target_folder = self._compute_item_rel_folder(
                 it, course_dir, unit_group_counts, unit_group_has_archive
             )
             exists = False
             if is_arc:
-                target_rel = f"{target_folder}/" if target_folder else f"{archive_stem(it.filename)}/"
+                arc_lbl = sanitize_code_package_segment(archive_stem(it.filename)) if it.category == "Code" else archive_stem(it.filename)
+                target_rel = f"{target_folder}/" if target_folder else f"{arc_lbl}/"
                 if course_dir is not None and target_folder:
                     cand = course_dir / Path(*target_folder.split("/"))
                     exists = cand.exists() and any(cand.iterdir())
             else:
-                target_rel = f"{target_folder}/{it.filename}" if target_folder else it.filename
+                target_rel = f"{target_folder}/{display_filename}" if target_folder else display_filename
                 if course_dir is not None:
-                    dest = (course_dir / Path(*target_folder.split("/")) / it.filename) if target_folder else (course_dir / it.filename)
+                    dest = (course_dir / Path(*target_folder.split("/")) / display_filename) if target_folder else (course_dir / display_filename)
                     exists = dest.exists() and (it.size == 0 or dest.stat().st_size == it.size)
 
             sz = int(it.size or 0)
@@ -1311,7 +1474,7 @@ class CourseDownloader:
             preview_items.append(
                 {
                     "file_id": it.file_id,
-                    "filename": it.filename,
+                    "filename": display_filename,
                     "category": it.category,
                     "target_folder": target_folder,
                     "target_rel": target_rel,
@@ -1680,9 +1843,14 @@ class CourseDownloader:
                 if orig_ext and not Path(new_nm).suffix:
                     new_nm += orig_ext
                 effective_name = new_nm
+            is_code_item = (item.category == "Code") or (
+                not is_arc and Path(effective_name).suffix.lower() in CODE_EXTENSIONS
+            )
+            if is_code_item and not is_arc:
+                effective_name = sanitize_code_filename(effective_name)
             has_custom_target = fid_str in custom_map
             planned_folder = (
-                custom_map[fid_str]
+                (sanitize_code_rel_folder(custom_map[fid_str], keep_numbered_root=(self.layout_preset == "numbered")) if is_code_item else custom_map[fid_str])
                 if has_custom_target
                 else self._compute_item_rel_folder(item, course_dir, unit_group_counts, unit_group_has_archive)
             )
@@ -1741,6 +1909,8 @@ class CourseDownloader:
                                 )
 
                             ide_rep = clean_ide_artifacts(unwrapped, dry_run=False, write_root_gitignore=False)
+                            if final_cat == "Code":
+                                self._sanitize_extracted_code_tree(unwrapped)
                             sub_dir = _dir_from_rel(final_folder)
                             rel_label = final_folder or archive_stem(item.filename)
                             out_tag = (final_folder.split("/")[0] if final_folder else final_cat) or "Files"
@@ -1764,7 +1934,8 @@ class CourseDownloader:
                                 stats["by_category"][final_cat] = stats["by_category"].get(final_cat, 0) + 1
                         else:
                             target_dir = _dir_from_rel(planned_folder)
-                            dest = target_dir / item.filename
+                            arc_out_name = sanitize_code_filename(item.filename) if is_code_item else item.filename
+                            dest = target_dir / arc_out_name
                             if dest.exists():
                                 self.log(f"  [Skip] {dest.name} already exists")
                                 with stats_lock:
