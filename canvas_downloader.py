@@ -282,6 +282,314 @@ def sanitize_code_filename(raw: str) -> str:
     return f"{stem}{ext_clean}"
 
 
+def _strip_java_comments_keep_len(text: str) -> str:
+    """Replace Java // and /* */ comments with spaces while preserving exact character offsets."""
+    out = list(text)
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                    break
+                if text[i] != "\n":
+                    out[i] = " "
+                i += 1
+        elif ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == q:
+                    i += 1
+                    break
+                i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _find_java_package_span(text: str) -> Optional[Tuple[int, int, str]]:
+    """
+    Locate a top-level Java package declaration outside comments/strings.
+    Also repairs accidental malformed 'package.Foo;' syntax if present.
+    Returns (start_idx, end_idx, old_pkg_name) or None.
+    """
+    masked = _strip_java_comments_keep_len(text)
+    # Match valid 'package foo.bar;' OR malformed 'package.foo.bar;' before first type declaration
+    m_type = re.search(r"\b(?:class|interface|enum|record)\b", masked)
+    head = masked[: m_type.start()] if m_type else masked
+    m = re.search(r"(?<![A-Za-z0-9_])package(?:\s+|\.)([A-Za-z_][A-Za-z0-9_.]*)\s*;", head)
+    if not m:
+        return None
+    return m.start(), m.end(), m.group(1).strip()
+
+
+def _find_java_insert_offset(text: str) -> int:
+    """Find the safest top offset (after BOM & leading header comments/blank lines) to insert 'package ...;'."""
+    n = len(text)
+    i = 1 if text.startswith("\ufeff") else 0
+    while i < n:
+        # Skip whitespace/newlines
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i + 1 < n and text[i : i + 2] == "/*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            i = end + 2
+            # Consume trailing newline after header comment
+            if i < n and text[i] == "\r":
+                i += 1
+            if i < n and text[i] == "\n":
+                i += 1
+            continue
+        if i + 1 < n and text[i : i + 2] == "//":
+            nl = text.find("\n", i + 2)
+            i = (nl + 1) if nl != -1 else n
+            continue
+        break
+    return i
+
+
+def _sanitize_code_tree_paths(root_dir: Path) -> dict:
+    """
+    Ensure every non-hidden subdirectory and code filename under `root_dir` has no spaces
+    and uses legal package/identifier names.
+    """
+    stats = {"renamed_dirs": 0, "renamed_files": 0}
+    if not root_dir.exists() or not root_dir.is_dir():
+        return stats
+
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
+
+    # 1. Rename code files (and space-containing files inside code dirs), skipping hidden dot-folders
+    for fp in sorted([p for p in root_dir.rglob("*") if p.is_file()], key=lambda x: len(x.parts), reverse=True):
+        rel_parts = fp.relative_to(root_dir).parts
+        if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
+            continue
+        if fp.name.startswith("."):
+            continue
+        ext = fp.suffix.lower()
+        if ext not in CODE_EXTENSIONS and " " not in fp.name:
+            continue
+        new_name = sanitize_code_filename(fp.name) if ext in CODE_EXTENSIONS else re.sub(r"\s+", "_", fp.name)
+        if new_name != fp.name:
+            target = fp.with_name(new_name)
+            if target.exists() and target != fp:
+                stem, sfx = Path(new_name).stem, Path(new_name).suffix
+                idx = 2
+                while fp.with_name(f"{stem}_{idx}{sfx}").exists():
+                    idx += 1
+                target = fp.with_name(f"{stem}_{idx}{sfx}")
+            try:
+                fp.rename(target)
+                stats["renamed_files"] += 1
+            except OSError:
+                pass
+
+    # 2. Rename directories bottom-up into package-legal identifiers
+    for dp in sorted([p for p in root_dir.rglob("*") if p.is_dir()], key=lambda x: len(x.parts), reverse=True):
+        rel_parts = dp.relative_to(root_dir).parts
+        if any(part.startswith(".") for part in rel_parts):
+            continue
+        if dp.name.lower() in PRESERVED_CODE_DIR_NAMES or dp.name.lower() in skip_dirs:
+            continue
+        new_dname = sanitize_code_package_segment(dp.name)
+        if new_dname != dp.name:
+            target = dp.with_name(new_dname)
+            if target.exists() and target != dp:
+                for child in sorted(dp.rglob("*")):
+                    c_rel = child.relative_to(dp)
+                    c_dst = target / c_rel
+                    if child.is_dir():
+                        c_dst.mkdir(parents=True, exist_ok=True)
+                    else:
+                        c_dst.parent.mkdir(parents=True, exist_ok=True)
+                        if not c_dst.exists():
+                            shutil.copy2(child, c_dst)
+                shutil.rmtree(dp, ignore_errors=True)
+                stats["renamed_dirs"] += 1
+            else:
+                try:
+                    dp.rename(target)
+                    stats["renamed_dirs"] += 1
+                except OSError:
+                    pass
+
+    return stats
+
+
+def normalize_java_packages(code_root: Path, sanitize_names: bool = True) -> dict:
+    """
+    Unify `code_root` (e.g., Code/) as ONE single Java Sources Root so every `.java` file:
+      1. Lives in a space-free, legal named package directory (never the unnamed default package).
+      2. Declares `package <exact.subpath>;` with a space after `package`, matching its exact
+         relative directory path under `code_root`.
+      3. Automatically updates sibling/internal `import` statements inside the same sub-project
+         when an extracted project's package gained a parent prefix (e.g. `import p.A;` ->
+         `import Lecture.Lecture_6.Lecture_6_2.src.p.A;`).
+    Idempotent: running multiple times produces 0 changes after the first normalization.
+    """
+    report = {
+        "source_root": str(code_root),
+        "scanned": 0,
+        "updated": 0,
+        "imports_updated": 0,
+        "renamed_dirs": 0,
+        "renamed_files": 0,
+        "root_default_files": [],
+    }
+    if not code_root.exists() or not code_root.is_dir():
+        return report
+
+    if sanitize_names:
+        r_stats = _sanitize_code_tree_paths(code_root)
+        report["renamed_dirs"] = r_stats["renamed_dirs"]
+        report["renamed_files"] = r_stats["renamed_files"]
+
+    skip_dirs = {"out", "build", "target", "node_modules", "__pycache__"}
+    java_files: List[Path] = []
+    for fp in sorted(code_root.rglob("*.java")):
+        if not fp.is_file():
+            continue
+        rel_parts = fp.relative_to(code_root).parts
+        if any(part.startswith(".") or part.lower() in skip_dirs for part in rel_parts[:-1]):
+            continue
+        java_files.append(fp)
+
+    report["scanned"] = len(java_files)
+    if not java_files:
+        return report
+
+    # Pass 1: Read files, compute exact expected package, and infer sub-project root mappings
+    file_records: List[dict] = []
+    # unit_root_dir -> {old_pkg: new_pkg}
+    unit_pkg_maps: Dict[Path, Dict[str, str]] = {}
+
+    for fp in java_files:
+        rel_dir_parts = fp.parent.relative_to(code_root).parts
+        if not rel_dir_parts:
+            # File sits directly in Code/ root (depth 0)
+            report["root_default_files"].append(fp.name)
+            continue
+        new_pkg = ".".join(rel_dir_parts)
+        try:
+            raw_text = fp.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raw_text = fp.read_text(encoding="latin-1")
+
+        pkg_span = _find_java_package_span(raw_text)
+        old_pkg = pkg_span[2] if pkg_span else ""
+
+        # Determine the sub-project's original source root so internal imports resolve accurately:
+        # e.g., Assignment/Assignment_1/src/hk/edu/... with old_pkg='hk.edu....' -> unit_root = Assignment/Assignment_1/src
+        # e.g., Lecture/Lecture_4/Lecture_4_4/src/Main.java with old_pkg='' -> unit_root = Lecture/Lecture_4/Lecture_4_4/src
+        unit_root = fp.parent
+        if old_pkg and new_pkg.endswith("." + old_pkg):
+            old_depth = len(old_pkg.split("."))
+            cand = fp.parent
+            for _ in range(old_depth):
+                cand = cand.parent
+            if code_root in cand.parents or cand == code_root:
+                unit_root = cand
+        elif "src" in rel_dir_parts:
+            src_idx = len(rel_dir_parts) - 1 - rel_dir_parts[::-1].index("src")
+            unit_root = code_root.joinpath(*rel_dir_parts[: src_idx + 1])
+
+        if old_pkg and old_pkg != new_pkg:
+            unit_pkg_maps.setdefault(unit_root, {})[old_pkg] = new_pkg
+
+        file_records.append(
+            {
+                "path": fp,
+                "text": raw_text,
+                "pkg_span": pkg_span,
+                "old_pkg": old_pkg,
+                "new_pkg": new_pkg,
+                "unit_root": unit_root,
+            }
+        )
+
+    # Pass 2: Rewrite package declaration and unit-local imports
+    for rec in file_records:
+        fp: Path = rec["path"]
+        text: str = rec["text"]
+        new_pkg: str = rec["new_pkg"]
+        pkg_span = rec["pkg_span"]
+        eol = "\r\n" if "\r\n" in text else "\n"
+        updated_text = text
+
+        # 2a. Fix or insert `package <new_pkg>;`
+        expected_stmt = f"package {new_pkg};"
+        if pkg_span is not None:
+            s_idx, e_idx, _old = pkg_span
+            if updated_text[s_idx:e_idx] != expected_stmt:
+                updated_text = updated_text[:s_idx] + expected_stmt + updated_text[e_idx:]
+        else:
+            ins = _find_java_insert_offset(updated_text)
+            prefix = updated_text[:ins]
+            suffix = updated_text[ins:]
+            sep_before = "" if (not prefix or prefix.endswith("\n") or prefix == "\ufeff") else eol
+            sep_after = (eol + eol) if suffix and not suffix.startswith(("\r", "\n")) else eol
+            updated_text = prefix + sep_before + expected_stmt + sep_after + suffix
+
+        # 2b. Rewrite internal sibling imports within the same unit root
+        local_map: Dict[str, str] = {}
+        # Collect mappings from the file's own unit_root (and any parent unit_root up to code_root)
+        cur = rec["unit_root"]
+        while True:
+            if cur in unit_pkg_maps:
+                for k, v in unit_pkg_maps[cur].items():
+                    local_map.setdefault(k, v)
+            if cur == code_root or cur.parent == cur:
+                break
+            cur = cur.parent
+
+        if local_map:
+            # Sort longest old_pkg first so more specific packages match before parent prefixes
+            sorted_mappings = sorted(local_map.items(), key=lambda kv: -len(kv[0]))
+            masked = _strip_java_comments_keep_len(updated_text)
+            edits: List[Tuple[int, int, str]] = []
+            for m in re.finditer(r"(?<![A-Za-z0-9_])import\s+(static\s+)?([A-Za-z_][A-Za-z0-9_.]*(?:\.\*)?)\s*;", masked):
+                is_static = m.group(1) or ""
+                imp_target = m.group(2)
+                for old_p, new_p in sorted_mappings:
+                    if imp_target.startswith(new_p + ".") or imp_target == new_p:
+                        break
+                    if imp_target.startswith(old_p + "."):
+                        rewritten = new_p + imp_target[len(old_p) :]
+                        edits.append((m.start(), m.end(), f"import {is_static}{rewritten};"))
+                        report["imports_updated"] += 1
+                        break
+            if edits:
+                for s_i, e_i, rep_s in reversed(edits):
+                    updated_text = updated_text[:s_i] + rep_s + updated_text[e_i:]
+
+        if updated_text != text:
+            try:
+                fp.write_text(updated_text, encoding="utf-8")
+                report["updated"] += 1
+            except OSError:
+                pass
+
+    return report
+
+
 def safe_dest_path(dest: Path, max_len: int = 235) -> Path:
     """Prevent Windows MAX_PATH failures by trimming overly long filenames while preserving extension."""
     s = str(dest)
@@ -899,12 +1207,11 @@ class CourseDownloader:
         keep_num_root = preset == "numbered"
 
         if preset == "flat":
+            if item.category == "Code":
+                raw_rel = f"{cat_name}/{stem}" if is_arc else f"{cat_name}/General"
+                return sanitize_code_rel_folder(raw_rel, keep_numbered_root=keep_num_root)
             raw_rel = f"{cat_name}/{stem}" if is_arc else cat_name
-            return (
-                sanitize_code_rel_folder(raw_rel, keep_numbered_root=keep_num_root)
-                if item.category == "Code"
-                else normalize_rel_folder(raw_rel)
-            )
+            return normalize_rel_folder(raw_rel)
 
         group_units = True if preset in ("smart", "numbered") else bool(self.custom_layout.get("group_units", True))
         split_code = True if preset in ("smart", "numbered") else bool(self.custom_layout.get("split_code_tracks", True))
@@ -1330,44 +1637,7 @@ class CourseDownloader:
         Walk an extracted Code archive bottom-up and ensure all coding source filenames
         and package subdirectories have no spaces and legal identifier names.
         """
-        # 1. Rename coding files first (preserving build/config filenames and non-code resources)
-        for fp in sorted([p for p in root_dir.rglob("*") if p.is_file()], key=lambda x: len(x.parts), reverse=True):
-            ext = fp.suffix.lower()
-            if ext not in CODE_EXTENSIONS and " " not in fp.name:
-                continue
-            if ext in CODE_EXTENSIONS:
-                new_name = sanitize_code_filename(fp.name)
-            else:
-                # For non-code files inside a Code project that still have spaces, replace spaces with '_'
-                new_name = re.sub(r"\s+", "_", fp.name)
-            if new_name != fp.name:
-                target = fp.with_name(new_name)
-                if target.exists() and target != fp:
-                    stem, sfx = Path(new_name).stem, Path(new_name).suffix
-                    idx = 2
-                    while fp.with_name(f"{stem}_{idx}{sfx}").exists():
-                        idx += 1
-                    target = fp.with_name(f"{stem}_{idx}{sfx}")
-                try:
-                    fp.rename(target)
-                except OSError:
-                    pass
-
-        # 2. Rename subdirectories bottom-up into package-legal identifiers
-        for dp in sorted([p for p in root_dir.rglob("*") if p.is_dir()], key=lambda x: len(x.parts), reverse=True):
-            if dp.name.lower() in PRESERVED_CODE_DIR_NAMES or dp.name.startswith("."):
-                continue
-            new_dname = sanitize_code_package_segment(dp.name)
-            if new_dname != dp.name:
-                target = dp.with_name(new_dname)
-                if target.exists() and target != dp:
-                    self._copy_tree_contents(dp, target)
-                    shutil.rmtree(dp, ignore_errors=True)
-                else:
-                    try:
-                        dp.rename(target)
-                    except OSError:
-                        pass
+        _sanitize_code_tree_paths(root_dir)
 
     def _copy_tree_contents(self, src_dir: Path, dest_dir: Path) -> int:
         copied = 0
@@ -2036,6 +2306,13 @@ class CourseDownloader:
                         f"  [IDE Cleanup] Removed {stats['ide_cleaned']['dirs']} redundant IDE folders & "
                         f"{stats['ide_cleaned']['files']} redundant IDE files; consolidated Code/.gitignore"
                     )
+                pkg_rep = normalize_java_packages(code_root, sanitize_names=True)
+                if pkg_rep["updated"] or pkg_rep["imports_updated"]:
+                    self.log(
+                        f"  [Java Packages] Synced package declarations for {pkg_rep['updated']} Java file(s)"
+                        + (f" & updated {pkg_rep['imports_updated']} internal import(s)" if pkg_rep["imports_updated"] else "")
+                        + f" under {code_root.name}/"
+                    )
 
         # Optional: Download Past Exam Papers from the selected university's exam library
         if past_papers_range and not self._is_cancelled():
@@ -2580,6 +2857,10 @@ def _make_log_entry(line: str) -> Optional[dict]:
         elif btag_low == "ide cleanup":
             kind = "ide"
             tag = "IDE Clean"
+            message = rest or clean
+        elif btag_low == "java packages":
+            kind = "ide"
+            tag = "Java Pkg"
             message = rest or clean
         elif btag_low == "markdown":
             kind = "saved"
@@ -3629,6 +3910,7 @@ def main():
     parser.add_argument("--past-papers-from", type=int, default=None, help="Start year for PolyU Library past papers")
     parser.add_argument("--past-papers-to", type=int, default=None, help="End year for PolyU Library past papers")
     parser.add_argument("--dry-check-ide", help="Run a non-destructive IDE cleanup dry-check on a directory")
+    parser.add_argument("--fix-java-packages", help="Normalize Java package & internal import declarations under a unified Code/ source root")
     parser.add_argument(
         "--recycle-test-files",
         action="store_true",
@@ -3642,6 +3924,11 @@ def main():
         rep = clean_ide_artifacts(Path(args.dry_check_ide), dry_run=True)
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         sys.exit(0 if rep["safe"] else 2)
+
+    if args.fix_java_packages:
+        rep = normalize_java_packages(Path(args.fix_java_packages), sanitize_names=True)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        sys.exit(0)
 
     if args.test_course:
         sys.exit(

@@ -41,7 +41,7 @@
 - **Sync Diff (`Check updates`)**: Scans enrolled courses against your local archive and lights up `+N new` badges on courses with freshly uploaded files.
 - **Calendar Deadlines Export (`Deadlines .ics`)**: Exports assignment and quiz due dates as standards-compliant RFC 5545 `.ics` files (with 24-hour reminders) for Apple Calendar, Google Calendar, or Outlook.
 - **Rich Markdown & AI / NotebookLM Study Packs**: Automatically archives Course Syllabus, Announcements, Assignment Instructions, Canvas Wiki Pages, Discussions, `Course_Index.md`, and a combined `NotebookLM_Study_Pack.md` dossier.
-- **Smart Code, Package-Safe Naming & Multi-IDE Cleanup**: Unpacks `.zip / .jar / .tar.* / .7z / .rar`, organizes code into space-free, package-legal folders (`Code/{Lecture, Lab, Tutorial, Assignment}/<Unit>`, e.g., `Lecture_7_8`, `Lab_1`, `Group_Project`), normalizes coding filenames to legal space-free identifiers (`Hello_World.java`, `my_script.py`), recursively strips redundant `.idea/`, `out/`, `*.iml`, `.vscode/`, `__pycache__/` junk, and writes a single consolidated `Code/.gitignore`.
+- **Smart Code, Unified Java Package Management & Multi-IDE Cleanup**: Unpacks `.zip / .jar / .tar.* / .7z / .rar`, organizes code under one unified `Code/` source root with space-free, package-legal folders (`Code/{Lecture, Lab, Tutorial, Assignment}/<Unit>`), automatically writes/syncs exact `package <subpath>;` declarations and internal `import` statements across all `.java` files so any class can be imported across packages (never stranded in the unnamed default package), strips redundant `.idea/`, `out/`, `*.iml`, `.vscode/`, `__pycache__/` junk, and writes a single consolidated `Code/.gitignore`.
 - **Local Study Library & SHA-256 Duplicate Finder**: Search across all downloaded courses, open or reveal files in Explorer, and safely move exact SHA-256 duplicate files to the Recycle Bin.
 - **Resilient & Safe**: Up to 3× concurrent downloads with exponential backoff on HTTP 429/5xx, large-file skip filter (`50 / 100 / 250 MB`), Windows `MAX_PATH` (>235 char) filename protection, instant Cancel, and a structured mineral-pigment Activity Logger (`墨录`).
 
@@ -77,6 +77,9 @@ python canvas_downloader.py
 ```bash
 # Dry-check redundant IDE files inside an existing Code folder (non-destructive)
 python canvas_downloader.py --dry-check-ide "/path/to/Course/Code"
+
+# Unify Java package & internal import declarations under an existing Code/ folder
+python canvas_downloader.py --fix-java-packages "/path/to/Course/Code"
 
 # Run local server only (without auto-opening a browser window)
 python canvas_downloader.py --serve-only --port 8765
